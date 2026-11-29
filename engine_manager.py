@@ -214,9 +214,10 @@ class Aria2Engine:
             stderr_output = ""
             if self._process.stderr:
                 stderr_output = self._process.stderr.read().decode(errors="replace")
+            exit_code = self._process.poll()
             self._kill_process()
             raise Aria2EngineError(
-                f"aria2c failed to start within {self._STARTUP_TIMEOUT_SEC}s.\n"
+                f"aria2c failed to start within {self._STARTUP_TIMEOUT_SEC}s (exit_code={exit_code}).\n"
                 f"stderr: {stderr_output}"
             )
 
@@ -303,7 +304,7 @@ class Aria2Engine:
             "--continue=true",                 # resume partial downloads
             "--max-concurrent-downloads=5",
             "--max-overall-download-limit=0",  # unlimited
-            "--file-allocation=falloc",        # fast pre-allocation (APFS on macOS, NTFS on Windows)
+            f"--file-allocation={'none' if platform.system() == 'Windows' else 'falloc'}",
 
             # ── BitTorrent / DHT ────────────────────────────────────────
             "--enable-dht=true",

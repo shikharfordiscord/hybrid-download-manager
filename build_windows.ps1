@@ -20,41 +20,59 @@ Write-Host "  HyDownload Manager — Windows Build Script" -ForegroundColor Cyan
 Write-Host "=====================================================" -ForegroundColor Cyan
 Write-Host ""
 
-# ── 1. Locate aria2c.exe ─────────────────────────────────────────────────
-$Aria2Candidates = @(
-    "C:\ProgramData\chocolatey\bin\aria2c.exe",
+# ── 1. Locate real aria2c.exe (skip Chocolatey shims!) ───────────────────
+# Note: C:\ProgramData\chocolatey\bin\aria2c.exe is a ~25KB Chocolatey shim
+# that fails when copied standalone. Always prefer the real binary in lib\.
+$Aria2Candidates = @()
+if (Test-Path "C:\ProgramData\chocolatey\lib\aria2") {
+    $Aria2Candidates += Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\aria2" -Filter "aria2c.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+}
+$Aria2Candidates += @(
     "C:\Program Files\aria2\aria2c.exe",
     "C:\Program Files (x86)\aria2\aria2c.exe",
     "$env:LOCALAPPDATA\aria2\aria2c.exe"
 )
 $Aria2Path = $null
 foreach ($p in $Aria2Candidates) {
-    if (Test-Path $p) { $Aria2Path = $p; break }
+    if ($p -and (Test-Path $p) -and ((Get-Item $p).Length -gt 500KB)) {
+        $Aria2Path = $p
+        break
+    }
 }
 if (-not $Aria2Path) {
     $found = Get-Command "aria2c.exe" -ErrorAction SilentlyContinue
-    if ($found) { $Aria2Path = $found.Source }
+    if ($found -and ((Get-Item $found.Source).Length -gt 500KB)) {
+        $Aria2Path = $found.Source
+    }
 }
 if (-not $Aria2Path) {
-    Write-Host "ERROR: aria2c.exe not found. Run: choco install aria2" -ForegroundColor Red
+    Write-Host "ERROR: Real aria2c.exe (>500KB) not found. Run: choco install aria2" -ForegroundColor Red
     exit 1
 }
-Write-Host "✓ aria2c found: $Aria2Path" -ForegroundColor Green
+Write-Host "✓ aria2c found: $Aria2Path ($([math]::Round((Get-Item $Aria2Path).Length / 1MB, 2)) MB)" -ForegroundColor Green
 
-# ── 2. Locate 7z.exe ────────────────────────────────────────────────────
+# ── 2. Locate 7z.exe (and 7z.dll) ───────────────────────────────────────
 $SevenZipCandidates = @(
     "C:\Program Files\7-Zip\7z.exe",
     "C:\Program Files (x86)\7-Zip\7z.exe",
     "$env:LOCALAPPDATA\7-Zip\7z.exe",
     "$env:PROGRAMFILES\7-Zip\7z.exe"
 )
+if (Test-Path "C:\ProgramData\chocolatey\lib\7zip") {
+    $SevenZipCandidates += Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\7zip" -Filter "7z.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+}
 $SevenZipPath = $null
 foreach ($p in $SevenZipCandidates) {
-    if (Test-Path $p) { $SevenZipPath = $p; break }
+    if ($p -and (Test-Path $p) -and ((Get-Item $p).Length -gt 100KB)) {
+        $SevenZipPath = $p
+        break
+    }
 }
 if (-not $SevenZipPath) {
     $found = Get-Command "7z.exe" -ErrorAction SilentlyContinue
-    if ($found) { $SevenZipPath = $found.Source }
+    if ($found -and ((Get-Item $found.Source).Length -gt 100KB)) {
+        $SevenZipPath = $found.Source
+    }
 }
 if (-not $SevenZipPath) {
     Write-Host "ERROR: 7z.exe not found. Run: choco install 7zip" -ForegroundColor Red
@@ -62,14 +80,24 @@ if (-not $SevenZipPath) {
 }
 Write-Host "✓ 7z found: $SevenZipPath" -ForegroundColor Green
 
-# ── 3. Stage binaries in build_bin/ ─────────────────────────────────────
+# ── 3. Stage binaries (and any sibling DLLs) in build_bin/ ──────────────
 $BuildBin = "build_bin"
 if (Test-Path $BuildBin) { Remove-Item -Recurse -Force $BuildBin }
 New-Item -ItemType Directory -Path $BuildBin | Out-Null
 
 Copy-Item $Aria2Path  "$BuildBin\aria2c.exe"
+$Aria2Dir = Split-Path $Aria2Path -Parent
+Get-ChildItem -Path $Aria2Dir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName "$BuildBin\"
+}
+
 Copy-Item $SevenZipPath "$BuildBin\7z.exe"
-Write-Host "✓ Binaries staged in $BuildBin\" -ForegroundColor Green
+$SevenZipDir = Split-Path $SevenZipPath -Parent
+if (Test-Path "$SevenZipDir\7z.dll") {
+    Copy-Item "$SevenZipDir\7z.dll" "$BuildBin\7z.dll"
+}
+Write-Host "✓ Binaries staged in $BuildBin\:" -ForegroundColor Green
+Get-ChildItem $BuildBin | ForEach-Object { Write-Host "   - $($_.Name) ($([math]::Round($_.Length / 1KB, 0)) KB)" }
 
 # ── 4. Clean previous build artefacts ───────────────────────────────────
 foreach ($d in @("dist", "build")) {
@@ -86,9 +114,8 @@ $PyInstallerArgs = @(
     "--windowed",           # No console window
     "--onedir",             # Folder output (faster startup than --onefile)
     "--noconfirm",
-    # Bundle aria2c and 7z next to the exe under bin/
-    "--add-data=build_bin\aria2c.exe;bin",
-    "--add-data=build_bin\7z.exe;bin",
+    # Bundle aria2c, 7z, and any sibling DLLs next to the exe under bin/
+    "--add-data=build_bin\*;bin",
     # Bundle the browser extension folder
     "--add-data=extension;extension",
     # Exclude heavy QtQuick modules we don't use
