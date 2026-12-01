@@ -116,8 +116,9 @@ $PyInstallerArgs = @(
     "--noconfirm",
     # Bundle aria2c, 7z, and any sibling DLLs next to the exe under bin/
     "--add-data=build_bin\*;bin",
-    # Bundle the browser extension folder
+    # Bundle the browser extension folder & QSS theme
     "--add-data=extension;extension",
+    "--add-data=styles.qss;.",
     # Exclude heavy QtQuick modules we don't use
     "--exclude-module=PyQt6.QtQuick",
     "--exclude-module=PyQt6.QtQuickWidgets",

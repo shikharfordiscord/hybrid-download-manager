@@ -41,6 +41,7 @@ pyinstaller \
   --add-data "build_bin/aria2c:bin" \
   --add-data "build_bin/7zz:bin" \
   --add-data "extension:extension" \
+  --add-data "styles.qss:." \
   --exclude-module PyQt6.QtQuick \
   --exclude-module PyQt6.QtQuickWidgets \
   --exclude-module PyQt6.QtQml \
@@ -61,9 +62,10 @@ cp -f build_bin/aria2c "$FW_BIN/aria2c"
 cp -f build_bin/7zz "$FW_BIN/7zz"
 chmod +x "$RES_BIN"/* "$FW_BIN"/*
 
-# 6. Ensure extension files are cleanly placed inside Contents/Resources/extension
+# 6. Ensure extension files & styles.qss are cleanly placed inside Contents/Resources
 mkdir -p "$RES_DIR/extension"
 cp -R extension/* "$RES_DIR/extension/"
+cp -f styles.qss "$RES_DIR/styles.qss"
 
 # 7. Set CFBundleName and CFBundleDisplayName in Info.plist to "hydownload managers"
 PLIST="$APP_PATH/Contents/Info.plist"

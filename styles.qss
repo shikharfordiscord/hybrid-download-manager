@@ -1,0 +1,385 @@
+/* ============================================================================
+   HyDownload Manager — Workstation Theme (Cross-Platform macOS & Windows)
+   5-Color Palette:
+     - Primary Canvas:   #08090A (Deep Black)
+     - Elevated Surface: #121415 / #181A1B  |  Border: #242728
+     - Left Sidebar:     #798478 (Grey Olive) | Border: #5E675D
+     - Primary Text:     #EDF7F6 (Azure Mist) | Muted: #9CA3AF
+     - Primary Accent:   #2660A4 (Baltic Blue)
+     - Status / Archive: #1B998B (Verdigris)
+   ============================================================================ */
+
+QMainWindow, QDialog {
+    background-color: #08090A;
+    color: #EDF7F6;
+}
+
+QWidget {
+    color: #EDF7F6;
+}
+
+/* ── Left Navigation Sidebar ────────────────────────────────────────────── */
+#Sidebar {
+    background-color: #798478;
+    border-right: 1px solid #5E675D;
+}
+
+#SidebarTitle {
+    color: #EDF7F6;
+    font-size: 14px;
+    font-weight: 600;
+    background: transparent;
+}
+
+#SidebarCategoryBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+
+#SidebarCategoryBtn:hover {
+    background-color: #697368;
+}
+
+#SidebarCategoryBtn[active="true"] {
+    background-color: #2660A4;
+}
+
+#SidebarCategoryLabel {
+    color: #EDF7F6;
+    font-size: 13px;
+    font-weight: 500;
+    background: transparent;
+}
+
+#SidebarCountBadge {
+    background-color: #5E675D;
+    color: #EDF7F6;
+    border-radius: 9px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+#SidebarCountBadge[active="true"] {
+    background-color: #1B487D;
+    color: #EDF7F6;
+}
+
+#RpcStatusCard {
+    background-color: #1B998B;
+    border: 1px solid #157D71;
+    border-radius: 8px;
+}
+
+#RpcTitleLabel {
+    color: #EDF7F6;
+    font-size: 13px;
+    font-weight: 600;
+    background: transparent;
+}
+
+#RpcSubtitleLabel {
+    color: #EDF7F6;
+    font-size: 11px;
+    background: transparent;
+}
+
+/* ── Top Action Toolbar ─────────────────────────────────────────────────── */
+#TopToolbar {
+    background-color: #08090A;
+    border-bottom: 1px solid #242728;
+}
+
+#PrimaryCtaBtn {
+    background-color: #2660A4;
+    color: #EDF7F6;
+    border: 1px solid #2F71BE;
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+#PrimaryCtaBtn:hover {
+    background-color: #2D6FBD;
+}
+
+#PrimaryCtaBtn:pressed {
+    background-color: #1E4D84;
+}
+
+#ToolbarIconBtn {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 6px;
+}
+
+#ToolbarIconBtn:hover {
+    background-color: #181A1B;
+    border: 1px solid #242728;
+}
+
+#ToolbarIconBtn:pressed {
+    background-color: #242728;
+}
+
+#SleepGuardBtn {
+    background-color: #121415;
+    color: #9CA3AF;
+    border: 1px solid #242728;
+    border-radius: 13px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+#SleepGuardBtn:checked {
+    background-color: #181A1B;
+    color: #EDF7F6;
+    border: 1px solid #2660A4;
+}
+
+#InterceptorPill {
+    background-color: #1B998B;
+    color: #EDF7F6;
+    border: 1px solid #157D71;
+    border-radius: 13px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+#InterceptorPill[online="false"] {
+    background-color: #181A1B;
+    color: #9CA3AF;
+    border: 1px solid #242728;
+}
+
+/* ── Main Transfer Queue Tree ───────────────────────────────────────────── */
+QTreeWidget#TransferTree {
+    background-color: #08090A;
+    alternate-background-color: #0E1011;
+    border: none;
+    outline: 0;
+    color: #EDF7F6;
+    font-size: 13px;
+    selection-background-color: #181A1B;
+}
+
+QTreeWidget#TransferTree::item {
+    height: 46px;
+    border-bottom: 1px solid #161819;
+    padding-left: 4px;
+    padding-right: 4px;
+}
+
+QTreeWidget#TransferTree::item:hover {
+    background-color: #121415;
+}
+
+QTreeWidget#TransferTree::item:selected {
+    background-color: #181A1B;
+}
+
+QHeaderView::section {
+    background-color: #08090A;
+    color: #9CA3AF;
+    border: none;
+    border-bottom: 1px solid #242728;
+    border-right: 1px solid #161819;
+    padding: 8px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+}
+
+QHeaderView::section:last {
+    border-right: none;
+}
+
+/* ── Collapsible Inspector Panel ────────────────────────────────────────── */
+#InspectorContainer {
+    background-color: #08090A;
+    border-top: 1px solid #242728;
+}
+
+#InspectorHeader {
+    background-color: #08090A;
+}
+
+#InspectorTitle {
+    color: #EDF7F6;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+#InspectorToggleBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 4px;
+    padding: 4px;
+}
+
+#InspectorToggleBtn:hover {
+    background-color: #181A1B;
+}
+
+#TelemetryCard {
+    background-color: #121415;
+    border: 1px solid #242728;
+    border-radius: 8px;
+}
+
+#CardTitle {
+    color: #EDF7F6;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+#CardSubtitle {
+    color: #9CA3AF;
+    font-size: 11px;
+}
+
+/* ── Bottom Global Status Bar ───────────────────────────────────────────── */
+#GlobalStatusBar {
+    background-color: #08090A;
+    border-top: 1px solid #242728;
+}
+
+#GlobalStatusLabel {
+    color: #EDF7F6;
+    font-size: 12px;
+}
+
+/* ── Splitter Handle ────────────────────────────────────────────────────── */
+QSplitter::handle {
+    background-color: #242728;
+    height: 1px;
+}
+
+/* ── Scrollbars ─────────────────────────────────────────────────────────── */
+QScrollBar:vertical {
+    background: #08090A;
+    width: 8px;
+    margin: 0;
+}
+
+QScrollBar::handle:vertical {
+    background: #242728;
+    min-height: 24px;
+    border-radius: 4px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: #3A3F42;
+}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    height: 0px;
+    background: none;
+}
+
+/* ── Dialogs, Inputs, Buttons, Menus ────────────────────────────────────── */
+QLineEdit, QTextEdit, QPlainTextEdit {
+    background-color: #121415;
+    color: #EDF7F6;
+    border: 1px solid #242728;
+    border-radius: 6px;
+    padding: 6px 10px;
+    selection-background-color: #2660A4;
+}
+
+QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {
+    border: 1px solid #2660A4;
+}
+
+QPushButton {
+    background-color: #181A1B;
+    color: #EDF7F6;
+    border: 1px solid #242728;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QPushButton:hover {
+    background-color: #242728;
+}
+
+QPushButton:pressed {
+    background-color: #121415;
+}
+
+QPushButton#DialogPrimaryBtn {
+    background-color: #2660A4;
+    border: 1px solid #2F71BE;
+    font-weight: 600;
+}
+
+QPushButton#DialogPrimaryBtn:hover {
+    background-color: #2D6FBD;
+}
+
+QCheckBox {
+    color: #EDF7F6;
+    spacing: 8px;
+    font-size: 12px;
+}
+
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid #3A3F42;
+    background-color: #121415;
+}
+
+QCheckBox::indicator:checked {
+    background-color: #2660A4;
+    border: 1px solid #2660A4;
+}
+
+QGroupBox {
+    background-color: #121415;
+    border: 1px solid #242728;
+    border-radius: 8px;
+    margin-top: 10px;
+    padding: 12px 10px 10px 10px;
+    font-weight: 600;
+    color: #EDF7F6;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 6px;
+    color: #EDF7F6;
+}
+
+QMenu {
+    background-color: #121415;
+    color: #EDF7F6;
+    border: 1px solid #242728;
+    padding: 4px;
+}
+
+QMenu::item {
+    padding: 6px 20px 6px 12px;
+    border-radius: 4px;
+}
+
+QMenu::item:selected {
+    background-color: #2660A4;
+}
+
+QMenu::separator {
+    height: 1px;
+    background: #242728;
+    margin: 4px 6px;
+}
