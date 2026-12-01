@@ -10,6 +10,7 @@ Combines:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -89,8 +90,41 @@ from repack_manager import RepackGroup, RepackManager, RepackStatus
 logger = logging.getLogger(__name__)
 
 APP_NAME = "hydownload managers"
-APP_VERSION = "2.0.0"
+APP_VERSION = "3.0.2"
 DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads" / "hydownload managers"
+SETTINGS_FILE = Path.home() / ".aria2" / "hydownload_settings.json"
+
+
+def load_last_download_dir() -> Path:
+    """Load the last user-chosen download directory, falling back to DEFAULT_DOWNLOAD_DIR."""
+    try:
+        if SETTINGS_FILE.is_file():
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            saved = data.get("last_download_dir")
+            if saved:
+                return Path(saved).expanduser()
+    except Exception as e:
+        logger.debug("Could not load settings: %s", e)
+    return DEFAULT_DOWNLOAD_DIR
+
+
+def save_last_download_dir(path: str | Path) -> None:
+    """Persist the last user-chosen download directory."""
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if SETTINGS_FILE.is_file():
+            try:
+                with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data["last_download_dir"] = str(Path(path).expanduser().resolve())
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception as e:
+        logger.debug("Could not save settings: %s", e)
 
 # Table Columns for Main Queue
 COL_NAME = 0
@@ -337,15 +371,16 @@ class MainWindow(QMainWindow):
         self.resize(1080, 680)
 
         # 1. Start Engine & Controller
-        DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        self.last_download_dir: Path = load_last_download_dir()
+        self.last_download_dir.mkdir(parents=True, exist_ok=True)
         try:
-            self.engine = Aria2Engine(download_dir=DEFAULT_DOWNLOAD_DIR, connections=16, splits=16).start()
+            self.engine = Aria2Engine(download_dir=self.last_download_dir, connections=16, splits=16).start()
         except Aria2EngineError as e:
             QMessageBox.critical(self, "Engine Failure", f"Could not start aria2 daemon:\n{e}")
             sys.exit(1)
 
         self.ctrl = DownloadController(self.engine)
-        self.repack_mgr = RepackManager(self.ctrl, default_dir=DEFAULT_DOWNLOAD_DIR)
+        self.repack_mgr = RepackManager(self.ctrl, default_dir=self.last_download_dir)
         self.caffeinate = SleepPreventer()
         self.last_completed_gids: set[str] = set()
         self.known_clipboard_text = ""
@@ -394,7 +429,7 @@ class MainWindow(QMainWindow):
 
         file_menu.addSeparator()
         act_reveal_dl = QAction("Open Downloads Folder", self)
-        act_reveal_dl.triggered.connect(lambda: reveal_in_finder(DEFAULT_DOWNLOAD_DIR))
+        act_reveal_dl.triggered.connect(lambda: reveal_in_finder(self.last_download_dir))
         file_menu.addAction(act_reveal_dl)
 
         file_menu.addSeparator()
@@ -662,12 +697,16 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot()
     def _on_add_download_dialog(self, initial_url: str = ""):
-        dlg = AddDownloadDialog(self, default_dir=DEFAULT_DOWNLOAD_DIR, initial_text=initial_url)
+        dlg = AddDownloadDialog(self, default_dir=self.last_download_dir, initial_text=initial_url)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.input_field.text().strip():
             url = dlg.input_field.text().strip()
-            folder = dlg.dir_field.text().strip() or str(DEFAULT_DOWNLOAD_DIR)
+            folder = dlg.dir_field.text().strip() or str(self.last_download_dir)
             try:
-                dl = self.ctrl.add(url, download_dir=folder)
+                folder_path = Path(folder).expanduser().resolve()
+                folder_path.mkdir(parents=True, exist_ok=True)
+                self.last_download_dir = folder_path
+                save_last_download_dir(folder_path)
+                dl = self.ctrl.add(url, download_dir=folder_path)
                 self.gids_order.append(dl.gid)
                 self.statusBar().showMessage(f"Queued: {dl.name}", 3000)
             except Exception as e:
@@ -762,7 +801,7 @@ class MainWindow(QMainWindow):
             grp = self.repack_mgr.create_group(
                 title=title,
                 link_items=items,
-                download_dir=DEFAULT_DOWNLOAD_DIR / title,
+                download_dir=self.last_download_dir / title,
                 auto_extract=self.chk_auto_extract.isChecked(),
                 auto_verify=self.chk_auto_verify.isChecked(),
                 sequential=self.chk_sequential.isChecked(),
@@ -942,7 +981,7 @@ class MainWindow(QMainWindow):
             options["referer"] = data["referrer"]
 
         try:
-            dl = self.ctrl.add(url, download_dir=DEFAULT_DOWNLOAD_DIR, options=options)
+            dl = self.ctrl.add(url, download_dir=self.last_download_dir, options=options)
             self.gids_order.append(dl.gid)
             send_notification("Caught from Browser", fname or dl.name, APP_NAME, tray_icon=self.tray)
             self._restore_from_tray()

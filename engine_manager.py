@@ -304,11 +304,13 @@ class Aria2Engine:
             "--continue=true",                 # resume partial downloads
             "--max-concurrent-downloads=5",
             "--max-overall-download-limit=0",  # unlimited
-            f"--file-allocation={'none' if platform.system() == 'Windows' else 'falloc'}",
+            "--file-allocation=none",          # instant start without disk pre-allocation pause
+            "--connect-timeout=10",
 
             # ── BitTorrent / DHT ────────────────────────────────────────
             "--enable-dht=true",
             "--enable-dht6=true",
+            "--enable-peer-exchange=true",
             "--dht-listen-port=6881-6999",
             f"--dht-file-path={Path.home() / '.aria2' / 'dht.dat'}",
             f"--dht-file-path6={Path.home() / '.aria2' / 'dht6.dat'}",
@@ -317,8 +319,11 @@ class Aria2Engine:
             "--dht-entry-point=router.bittorrent.com:6881",
             "--dht-entry-point=router.utorrent.com:6881",
             f"--bt-tracker={','.join(DEFAULT_BT_TRACKERS)}",
+            "--bt-tracker-connect-timeout=5",  # don't stall 60s on dead trackers after metadata
+            "--bt-tracker-timeout=5",
             "--bt-enable-lpd=true",            # local peer discovery
             "--bt-max-peers=80",
+            "--bt-prioritize-piece=head",
             "--seed-time=0",                   # stop seeding immediately after download completes
             "--seed-ratio=1.0",
             "--bt-save-metadata=true",
