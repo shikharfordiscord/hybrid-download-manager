@@ -18,15 +18,24 @@ A cross-platform desktop download manager for **macOS and Windows** that combine
 | **Windows** (10 / 11, 64-bit) | [Latest Windows Release →](https://github.com/shikharfordiscord/hybrid-download-manager/releases/latest) | Windows 10 (64-bit)+ |
 
 ### macOS Quick Start
+
+**Option 1 — One-Line Terminal Install (Recommended, no Gatekeeper popup):**
+```bash
+curl -L https://github.com/shikharfordiscord/hybrid-download-manager/releases/latest/download/HyDownload-Manager-macOS.zip -o /tmp/HyDownload.zip && ditto -xk /tmp/HyDownload.zip /Applications/ && xattr -cr "/Applications/hydownload managers.app" && rm /tmp/HyDownload.zip
+```
+
+**Option 2 — Manual ZIP Download:**
 1. Download `HyDownload-Manager-macOS.zip` from the latest release.
-2. Extract the ZIP — you'll get `hydownload managers.app`.
-3. Drag it to `/Applications`.
-4. **First launch only:** right-click the app → **Open** (to bypass Gatekeeper).
+2. Extract the ZIP and drag `hydownload managers.app` into `/Applications`.
+3. **First launch only** *(because the app is open-source and not Apple-notarized)*:
+   - On **macOS Sequoia / Sonoma**: Double-click the app, click **Done**, then open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
+   - On **older macOS**: Right-click the app → **Open**.
+   - Or run `xattr -cr "/Applications/hydownload managers.app"` in Terminal.
 
 ### Windows Quick Start
 1. Download `HyDownload-Manager-Windows.zip` from the latest release.
 2. Extract the ZIP anywhere (e.g., `C:\Users\<You>\Apps\hydownload managers\`).
-3. Run `hydownload managers.exe`. No installation needed.
+3. Run `hydownload managers.exe`. *(If Windows SmartScreen appears on first launch, click **More info → Run anyway**.)*
 
 ---
 
