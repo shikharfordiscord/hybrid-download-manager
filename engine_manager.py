@@ -303,7 +303,10 @@ class Aria2Engine:
             "--min-split-size=1M",
             "--continue=true",                 # resume partial downloads
             "--max-concurrent-downloads=5",
+            "--optimize-concurrent-downloads=true",
             "--max-overall-download-limit=0",  # unlimited
+            "--max-overall-upload-limit=1M",   # prevent upload saturation from choking download ACKs
+            "--disk-cache=64M",                # larger write buffer reduces disk I/O bottlenecks
             "--file-allocation=none",          # instant start without disk pre-allocation pause
             "--connect-timeout=10",
 
@@ -311,6 +314,7 @@ class Aria2Engine:
             "--enable-dht=true",
             "--enable-dht6=true",
             "--enable-peer-exchange=true",
+            "--listen-port=6881-6999",
             "--dht-listen-port=6881-6999",
             f"--dht-file-path={Path.home() / '.aria2' / 'dht.dat'}",
             f"--dht-file-path6={Path.home() / '.aria2' / 'dht6.dat'}",
@@ -322,7 +326,8 @@ class Aria2Engine:
             "--bt-tracker-connect-timeout=5",  # don't stall 60s on dead trackers after metadata
             "--bt-tracker-timeout=5",
             "--bt-enable-lpd=true",            # local peer discovery
-            "--bt-max-peers=80",
+            "--bt-max-peers=150",
+            "--bt-request-peer-speed-limit=200K",
             "--bt-prioritize-piece=head",
             "--seed-time=0",                   # stop seeding immediately after download completes
             "--seed-ratio=1.0",
