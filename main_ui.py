@@ -17,10 +17,12 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import (
+    QEvent,
     QSize,
     Qt,
     QThread,
@@ -1191,6 +1193,22 @@ class MainWindow(QMainWindow):
             if reply == QMessageBox.StandardButton.Yes:
                 self._on_add_download_dialog(initial_url=text)
 
+    @pyqtSlot(str)
+    def queue_external_uri(self, uri: str):
+        """Queue a magnet: link or .torrent file received from OS FileOpen / CLI."""
+        uri = (uri or "").strip()
+        if not uri:
+            return
+        try:
+            dl = self.ctrl.add(uri, download_dir=self.last_download_dir)
+            self.gids_order.append(dl.gid)
+            self._source_urls[dl.gid] = uri
+            send_notification("Magnet / Torrent Added", dl.name, APP_NAME, tray_icon=self.tray)
+            self._restore_from_tray()
+        except Exception as e:
+            logger.error("Failed to queue external URI %s: %s", uri[:80], e)
+            QMessageBox.warning(self, "Add Failed", f"Could not add transfer:\n{e}")
+
     # ── Graceful Teardown ───────────────────────────────────────────────
 
     def closeEvent(self, event):
@@ -1210,13 +1228,54 @@ class MainWindow(QMainWindow):
 
 
 # ════════════════════════════════════════════════════════════════════════
-#  Main Entrypoint
+#  Main Entrypoint & OS URL / FileOpen Application Wrapper
 # ════════════════════════════════════════════════════════════════════════
+
+class HyDownloadApplication(QApplication):
+    """QApplication subclass that intercepts macOS QFileOpenEvent for magnet: and .torrent."""
+
+    open_uri_requested = pyqtSignal(str)
+
+    def event(self, e) -> bool:
+        if e.type() == QEvent.Type.FileOpen:
+            url_str = e.url().toString() if hasattr(e, "url") else ""
+            file_str = e.file() if hasattr(e, "file") else ""
+            target = url_str or file_str
+            if target:
+                self.open_uri_requested.emit(target)
+                return True
+        return super().event(e)
+
+
+def _forward_to_running_instance(uri: str, port: int = 6801) -> bool:
+    """If HyDownload Manager is already running, forward the URI via HTTP :6801/add."""
+    try:
+        payload = json.dumps({"url": uri}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/add",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s")
 
-    app = QApplication(sys.argv)
+    cli_uris = [
+        a for a in sys.argv[1:]
+        if a.lower().startswith("magnet:") or a.lower().endswith(".torrent")
+    ]
+    if cli_uris:
+        forwarded_all = all(_forward_to_running_instance(u) for u in cli_uris)
+        if forwarded_all:
+            sys.exit(0)
+
+    app = HyDownloadApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setStyle(get_app_style())
@@ -1231,7 +1290,12 @@ def main():
         logger.warning("styles.qss not found at %s", qss_path)
 
     window = MainWindow(mono_family=mono_family)
+    app.open_uri_requested.connect(window.queue_external_uri)
     window.show()
+
+    for uri in cli_uris:
+        QTimer.singleShot(250, lambda u=uri: window.queue_external_uri(u))
+
     sys.exit(app.exec())
 
 

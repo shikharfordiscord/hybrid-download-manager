@@ -58,6 +58,7 @@ from platform_service import (
     get_resource_path,
     get_reveal_label,
     get_sleep_label,
+    register_magnet_handler,
     reveal_in_file_manager,
 )
 from repack_manager import RepackManager
@@ -836,6 +837,16 @@ class SettingsDialog(QDialog):
         self.chk_sleep = QCheckBox(get_sleep_label())
         self.chk_sleep.setChecked(sleep_enabled)
         form.addRow("Sleep Guard:", self.chk_sleep)
+
+        row_mag = QHBoxLayout()
+        btn_magnet = QPushButton("Set as Default for Magnet Links")
+        btn_magnet.clicked.connect(self._on_register_magnet)
+        row_mag.addWidget(btn_magnet)
+        self.lbl_magnet_status = QLabel("")
+        self.lbl_magnet_status.setStyleSheet(f"color: {COLOR_VERDIGRIS}; font-size: 11px;")
+        row_mag.addWidget(self.lbl_magnet_status, stretch=1)
+        form.addRow("Magnet Links:", row_mag)
+
         layout.addWidget(grp_gen)
 
         grp_ext = QGroupBox("Browser Companion Extension (Chrome / Edge / Brave / Arc)")
@@ -865,6 +876,18 @@ class SettingsDialog(QDialog):
         d = QFileDialog.getExistingDirectory(self, "Select Default Download Folder", self.dir_field.text())
         if d:
             self.dir_field.setText(d)
+
+    def _on_register_magnet(self):
+        ok, msg = register_magnet_handler()
+        self.lbl_magnet_status.setStyleSheet(
+            f"color: {COLOR_VERDIGRIS if ok else COLOR_ERROR}; font-size: 11px;"
+        )
+        self.lbl_magnet_status.setText("Registered ✓" if ok else "Failed")
+        from PyQt6.QtWidgets import QMessageBox
+        if ok:
+            QMessageBox.information(self, "Magnet Handler", msg)
+        else:
+            QMessageBox.warning(self, "Magnet Handler", msg)
 
 
 # ════════════════════════════════════════════════════════════════════════

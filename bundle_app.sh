@@ -67,12 +67,14 @@ mkdir -p "$RES_DIR/extension"
 cp -R extension/* "$RES_DIR/extension/"
 cp -f styles.qss "$RES_DIR/styles.qss"
 
-# 7. Set CFBundleName and CFBundleDisplayName in Info.plist to "hydownload managers"
+# 7. Set CFBundleName, CFBundleDisplayName, and register magnet: + .torrent handlers in Info.plist
 PLIST="$APP_PATH/Contents/Info.plist"
 if [ -f "$PLIST" ]; then
   plutil -replace CFBundleName -string "hydownload managers" "$PLIST"
   plutil -replace CFBundleDisplayName -string "hydownload managers" "$PLIST"
-  echo "✓ Updated Info.plist CFBundleName and CFBundleDisplayName to 'hydownload managers'"
+  plutil -replace CFBundleURLTypes -xml '<array><dict><key>CFBundleURLName</key><string>Magnet URI</string><key>CFBundleURLSchemes</key><array><string>magnet</string></array></dict></array>' "$PLIST"
+  plutil -replace CFBundleDocumentTypes -xml '<array><dict><key>CFBundleTypeName</key><string>BitTorrent File</string><key>CFBundleTypeExtensions</key><array><string>torrent</string></array><key>CFBundleTypeRole</key><string>Viewer</string></dict></array>' "$PLIST"
+  echo "✓ Updated Info.plist with app name, magnet: URL scheme, and .torrent document type"
 fi
 
 # 8. Ad-hoc code signing & remove quarantine attributes

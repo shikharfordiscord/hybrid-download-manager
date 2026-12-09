@@ -289,3 +289,84 @@ def get_reveal_label() -> str:
     if IS_MACOS:
         return "Reveal in Finder"
     return "Show in Explorer"
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  Default Magnet / Torrent OS Handler Registration
+# ════════════════════════════════════════════════════════════════════════
+
+BUNDLE_ID = "com.hydownload.managers"
+
+
+def register_magnet_handler() -> tuple[bool, str]:
+    """
+    Register HyDownload Manager as the default OS handler for magnet: links.
+    Returns (success, human_message).
+    """
+    try:
+        if IS_MACOS:
+            import ctypes
+            import ctypes.util
+
+            # Ensure LaunchServices has indexed the .app bundle if installed
+            app_bundle = Path("/Applications/hydownload managers.app")
+            if not app_bundle.exists() and hasattr(sys, "_MEIPASS"):
+                # Try resolving from current frozen executable: .../Contents/MacOS/hydownload managers
+                cand = Path(sys.executable).resolve().parent.parent.parent
+                if cand.suffix == ".app":
+                    app_bundle = cand
+
+            lsregister = Path(
+                "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+                "LaunchServices.framework/Support/lsregister"
+            )
+            if app_bundle.exists() and lsregister.exists():
+                subprocess.run([str(lsregister), "-f", str(app_bundle)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            cs = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+            cs.LSSetDefaultHandlerForURLScheme.restype = ctypes.c_int32
+            cs.LSSetDefaultHandlerForURLScheme.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+            kCFStringEncodingUTF8 = 0x08000100
+            scheme_ref = cf.CFStringCreateWithCString(None, b"magnet", kCFStringEncodingUTF8)
+            bundle_ref = cf.CFStringCreateWithCString(None, BUNDLE_ID.encode("utf-8"), kCFStringEncodingUTF8)
+            try:
+                status = cs.LSSetDefaultHandlerForURLScheme(scheme_ref, bundle_ref)
+            finally:
+                if scheme_ref:
+                    cf.CFRelease(scheme_ref)
+                if bundle_ref:
+                    cf.CFRelease(bundle_ref)
+
+            if status == 0:
+                return True, "HyDownload Manager is now the default handler for magnet: links on macOS."
+            return False, f"macOS LaunchServices returned status {status}. Make sure the app is in /Applications."
+
+        elif IS_WINDOWS:
+            import winreg
+
+            if getattr(sys, "frozen", False):
+                cmd = f'"{sys.executable}" "%1"'
+            else:
+                main_py = Path(__file__).parent.resolve() / "main_ui.py"
+                cmd = f'"{sys.executable}" "{main_py}" "%1"'
+
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\magnet") as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:Magnet Link")
+                winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\magnet\shell\open\command") as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd)
+
+            return True, "HyDownload Manager is now the default handler for magnet: links on Windows."
+
+        return False, "Automatic magnet registration is only supported on macOS and Windows."
+    except Exception as e:
+        logger.error("Failed to register magnet handler: %s", e)
+        return False, f"Could not register magnet handler: {e}"
