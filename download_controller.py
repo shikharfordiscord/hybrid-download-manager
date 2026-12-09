@@ -417,7 +417,25 @@ class DownloadController:
 
     def cancel(self, gid: str) -> bool:
         dl = self._api.get_download(gid)
-        return dl.remove(force=True)
+        try:
+            files = [f.path for f in dl.files if f.path]
+        except Exception:
+            files = []
+        res = dl.remove(force=True)
+        self._cleanup_aria2_control_files(files)
+        return res
+
+    @staticmethod
+    def _cleanup_aria2_control_files(files: list[str]) -> None:
+        """Remove leftover .aria2 control files after completion or cancellation."""
+        for fpath in files:
+            try:
+                p = Path(fpath)
+                for candidate in (Path(f"{p}.aria2"), Path(f"{p.parent}.aria2")):
+                    if candidate.is_file():
+                        candidate.unlink()
+            except Exception:
+                pass
 
     def pause_all(self) -> None:
         self._api.pause_all()
@@ -485,6 +503,8 @@ class DownloadController:
                     dl.pause()
                 except Exception:
                     pass
+            # Clean up any leftover .aria2 control file left by pausing a seeder
+            self._cleanup_aria2_control_files(files)
 
         followed = []
         raw_followed = getattr(dl, "followed_by", []) or []
