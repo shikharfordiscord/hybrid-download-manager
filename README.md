@@ -92,7 +92,7 @@ curl -L https://github.com/shikharfordiscord/hybrid-download-manager/releases/la
 ## Prerequisites
 
 ### macOS
-- macOS 12.0 or newer
+- macOS 13.0+ (Apple Silicon)
 - Python 3.10+
 - Homebrew packages:
   ```bash

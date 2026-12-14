@@ -325,13 +325,12 @@ def register_magnet_handler() -> tuple[bool, str]:
             import ctypes
             import ctypes.util
 
-            # Ensure LaunchServices has indexed the .app bundle if installed
-            app_bundle = Path("/Applications/hydownload managers.app")
-            if not app_bundle.exists() and hasattr(sys, "_MEIPASS"):
-                # Try resolving from current frozen executable: .../Contents/MacOS/hydownload managers
-                cand = Path(sys.executable).resolve().parent.parent.parent
-                if cand.suffix == ".app":
-                    app_bundle = cand
+            # Resolve active .app bundle unconditionally (supports ~/Applications and dist/)
+            cand = Path(sys.executable).resolve().parent.parent.parent
+            if cand.suffix == ".app" and cand.exists():
+                app_bundle = cand
+            else:
+                app_bundle = Path("/Applications/hydownload managers.app")
 
             lsregister = Path(
                 "/System/Library/Frameworks/CoreServices.framework/Frameworks/"

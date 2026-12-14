@@ -33,7 +33,9 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
       const ext = filename.includes(".") ? filename.split(".").pop().toLowerCase() : "";
       const extensions = res.extensions || DEFAULT_EXTENSIONS;
       const isMatchedExt = extensions.includes(ext);
-      const isMultipart = /\.part\d+\.rar$/i.test(filename) || /\.\d{3}$/.test(filename);
+      const isMultipart =
+        /\.part\d+\.(rar|7z|zip|exe)$/i.test(filename) ||
+        /\.(r\d{2,3}|z\d{2,3}|\d{3,4})$/i.test(filename);
 
       if (!isMatchedExt && !isMultipart) {
         suggest();
@@ -80,6 +82,7 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 
       if (response.ok) {
         chrome.downloads.cancel(item.id, () => {
+          void chrome.runtime.lastError;
           suggest();
         });
       } else {

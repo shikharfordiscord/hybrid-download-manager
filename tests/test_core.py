@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
 
 from app_state import is_clipboard_download_url
 from browser_interceptor import BrowserInterceptorServer
+from engine_manager import Aria2Engine
 from platform_service import SleepPreventer, send_notification
 from queue_manager import partition_pasted_links
 from repack_manager import RepackManager, RepackStatus, parse_multipart_name
@@ -74,6 +75,31 @@ class TestFilenameAndArchiveParsing(unittest.TestCase):
             first = mgr._find_first_part(grp)
             self.assertIsNotNone(first)
             self.assertEqual(first.name, "archive.rar")
+
+    def test_media_files_stay_separate_from_split_archives(self):
+        mgr = RepackManager(download_controller=None)
+        blob = (
+            "https://cdn.example.com/Movie_Part1.mkv\n"
+            "https://cdn.example.com/Movie.part02.rar\n"
+            "https://cdn.example.com/Movie.part03.rar\n"
+            "https://cdn.example.com/Movie.part01.zip\n"
+        )
+        clusters = mgr.parse_links_blob(blob)
+        all_filenames = {k: [i["filename"] for i in v] for k, v in clusters.items()}
+        # Movie_Part1.mkv must never be merged into the Movie RAR cluster
+        rar_cluster = next(v for v in all_filenames.values() if "Movie.part02.rar" in v)
+        self.assertEqual(rar_cluster, ["Movie.part02.rar", "Movie.part03.rar"])
+        self.assertNotIn("Movie_Part1.mkv", rar_cluster)
+        self.assertNotIn("Movie.part01.zip", rar_cluster)
+
+    def test_create_group_generates_unique_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = RepackManager(download_controller=None, default_dir=tmp)
+            items = [{"url": "http://x/a.part01.rar", "filename": "a.part01.rar", "part": 1}]
+            g1 = mgr.create_group("SameTitle", items, download_dir=Path(tmp) / "out", auto_extract=False)
+            g2 = mgr.create_group("SameTitle", items, download_dir=Path(tmp) / "out", auto_extract=False)
+            self.assertNotEqual(g1.group_id, g2.group_id)
+            self.assertEqual(len(mgr.groups), 2)
 
 
 class TestArchiveCompletionAndVerification(unittest.TestCase):
@@ -138,6 +164,99 @@ class TestArchiveCompletionAndVerification(unittest.TestCase):
             mgr._post_process_worker(grp)
             self.assertEqual(grp.status, RepackStatus.COMPLETED)
             self.assertEqual(grp.status_message, "Completed (checksum verified)")
+
+    def test_rebind_restored_downloads_matches_by_path_and_clears_stale_gid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            part1_path = (d / "set.part01.rar").resolve()
+            part2_path = (d / "set.part02.rar").resolve()
+            dispatched = []
+
+            fake_ctrl = SimpleNamespace(
+                add=lambda url, download_dir=None: (dispatched.append(url), SimpleNamespace(gid="fresh_p2"))[1],
+                get_stats=lambda gid: None,
+            )
+            mgr = RepackManager(fake_ctrl, default_dir=d)
+            mgr.load_serialized([{
+                "group_id": "grp123",
+                "title": "TestSet",
+                "download_dir": str(d),
+                "extract_dir": None,
+                "status": "DOWNLOADING",
+                "status_message": "Downloading Part 1 of 2",
+                "auto_extract": False,
+                "auto_verify": False,
+                "sequential": True,
+                "parts": [
+                    {
+                        "url": "http://x/set.part01.rar",
+                        "filename": "set.part01.rar",
+                        "part_num": 1,
+                        "gid": "stale_gid_1",
+                        "completed": False,
+                        "file_path": str(part1_path),
+                    },
+                    {
+                        "url": "http://x/set.part02.rar",
+                        "filename": "set.part02.rar",
+                        "part_num": 2,
+                        "gid": "stale_gid_2",
+                        "completed": False,
+                        "file_path": None,
+                    },
+                ],
+            }])
+
+            restored_stats = [
+                SimpleNamespace(
+                    gid="new_gid_1",
+                    is_complete=True,
+                    files=[str(part1_path)],
+                ),
+            ]
+            mgr.rebind_restored_downloads(restored_stats)
+
+            grp = mgr.groups["grp123"]
+            self.assertTrue(grp.parts[0].completed)
+            self.assertEqual(grp.parts[0].gid, "new_gid_1")
+            self.assertEqual(grp.parts[0].file_path, part1_path)
+            # Stale gid_2 was unmatched -> cleared and immediately re-dispatched for sequential next part
+            self.assertEqual(dispatched, ["http://x/set.part02.rar"])
+            self.assertEqual(grp.parts[1].gid, "fresh_p2")
+
+
+class TestEngineSessionRecoveryAndFlags(unittest.TestCase):
+    def test_start_recovers_from_corrupted_session_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = Path(tmp) / "hydownload.session"
+            sess.write_text("CORRUPT_SESSION_DATA", encoding="utf-8")
+
+            with patch.object(Aria2Engine, "_find_aria2c", return_value="/usr/bin/aria2c"):
+                engine = Aria2Engine(download_dir=tmp, session_file=sess)
+
+            # Verify --seed-time=0 is not emitted while --seed-ratio=1.0 is preserved
+            cmd_with_session = engine._build_command()
+            self.assertNotIn("--seed-time=0", cmd_with_session)
+            self.assertIn("--seed-ratio=1.0", cmd_with_session)
+            self.assertIn(f"--input-file={sess.resolve()}", cmd_with_session)
+
+            seen_cmds = []
+
+            def fake_launch():
+                c = engine._build_command()
+                seen_cmds.append(c)
+                if len(seen_cmds) == 1:
+                    return False, "session parse failed"
+                return True, ""
+
+            with patch.object(engine, "_launch_and_wait", side_effect=fake_launch), \
+                 patch("engine_manager.atexit.register"):
+                engine.start()
+
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertFalse(engine.session_file.exists())
+            self.assertTrue(engine.session_file.with_suffix(".session.bak").is_file())
+            self.assertFalse(any(a.startswith("--input-file=") for a in seen_cmds[1]))
 
 
 class TestInterceptorServer(unittest.TestCase):

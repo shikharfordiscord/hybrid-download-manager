@@ -188,20 +188,11 @@ class Aria2Engine:
 
     # ── Public API ──────────────────────────────────────────────────────
 
-    def start(self) -> "Aria2Engine":
-        """Launch the aria2c daemon and block until the RPC port is ready."""
-        if self.is_running:
-            logger.info("aria2c is already running on port %d", self.rpc_port)
-            return self
-
-        self._rpc_port = self._find_free_port()
-        self.download_dir.mkdir(parents=True, exist_ok=True)
-        (Path.home() / ".aria2").mkdir(parents=True, exist_ok=True)
-
+    def _launch_and_wait(self) -> tuple[bool, str]:
+        """Build command, launch aria2c subprocess, and wait for RPC readiness."""
         cmd = self._build_command()
         logger.info("Starting aria2c: %s", " ".join(cmd))
 
-        # Build platform-specific Popen kwargs
         popen_kwargs: dict = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.PIPE,
@@ -213,28 +204,48 @@ class Aria2Engine:
             # Prevent the child from receiving Ctrl-C meant for the parent
             popen_kwargs["preexec_fn"] = os.setpgrp
 
-        # Launch as a hidden daemon-like subprocess
         self._process = subprocess.Popen(cmd, **popen_kwargs)
 
-        # Wait for the RPC port to become responsive
-        if not self._wait_for_rpc():
-            stderr_output = ""
-            if self._process.stderr:
-                stderr_output = self._process.stderr.read().decode(errors="replace")
-            exit_code = self._process.poll()
-            self._kill_process()
+        if self._wait_for_rpc():
+            return True, ""
+
+        stderr_output = ""
+        if self._process and self._process.stderr:
+            stderr_output = self._process.stderr.read().decode(errors="replace")
+        exit_code = self._process.poll() if self._process else None
+        self._kill_process()
+        return False, f"(exit_code={exit_code}) {stderr_output}".strip()
+
+    def start(self) -> "Aria2Engine":
+        """Launch the aria2c daemon and block until the RPC port is ready."""
+        if self.is_running:
+            logger.info("aria2c is already running on port %d", self.rpc_port)
+            return self
+
+        self._rpc_port = self._find_free_port()
+        self.download_dir.mkdir(parents=True, exist_ok=True)
+        (Path.home() / ".aria2").mkdir(parents=True, exist_ok=True)
+
+        ok, stderr_output = self._launch_and_wait()
+        if not ok and self.session_file.is_file():
+            logger.warning(
+                "aria2c failed to start with session file %s; backing up and retrying clean launch.",
+                self.session_file,
+            )
+            try:
+                self.session_file.replace(self.session_file.with_suffix(".session.bak"))
+            except OSError as e:
+                logger.warning("Could not back up corrupted session file %s: %s", self.session_file, e)
+            ok, stderr_output = self._launch_and_wait()
+
+        if not ok:
             raise Aria2EngineError(
-                f"aria2c failed to start within {self._STARTUP_TIMEOUT_SEC}s (exit_code={exit_code}).\n"
+                f"aria2c failed to start within {self._STARTUP_TIMEOUT_SEC}s.\n"
                 f"stderr: {stderr_output}"
             )
 
-        # Register cleanup handlers
+        # Register atexit fallback (let Qt handle normal termination via closeEvent)
         atexit.register(self.stop)
-        # SIGTERM and SIGINT don't exist on Windows; guard accordingly
-        if hasattr(signal, "SIGTERM"):
-            signal.signal(signal.SIGTERM, self._signal_handler)
-        if hasattr(signal, "SIGINT"):
-            signal.signal(signal.SIGINT, self._signal_handler)
 
         logger.info(
             "aria2c ready — RPC on port %d, download dir: %s",
@@ -336,7 +347,6 @@ class Aria2Engine:
             "--bt-max-peers=150",
             "--bt-request-peer-speed-limit=200K",
             "--bt-prioritize-piece=head",
-            "--seed-time=0",                   # stop seeding immediately after download completes
             "--seed-ratio=1.0",
             "--bt-save-metadata=true",
             "--follow-torrent=mem",            # parse .torrent in memory

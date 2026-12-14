@@ -190,6 +190,10 @@ class MainWindow(QMainWindow):
         self.gids_order: list[str] = list(session.get("gids_order", []))
         self._source_urls: dict[str, str] = dict(session.get("source_urls", {}))
         self.repack_mgr.load_serialized(session.get("repack_groups", []))
+        try:
+            self.repack_mgr.rebind_restored_downloads(self.ctrl.get_all_stats())
+        except Exception as e:
+            logger.warning("Could not rebind restored archive parts: %s", e)
 
         self.last_completed_gids: set[str] = set()
         self._latest_stats: dict[str, DownloadStats] = {}
@@ -796,6 +800,8 @@ class MainWindow(QMainWindow):
             grp = self.repack_mgr.groups.get(group_id)
             if not grp:
                 return
+            if grp.status in (RepackStatus.VERIFYING, RepackStatus.EXTRACTING):
+                return
             grp.status = RepackStatus.EXTRACTING
             grp.status_message = "Extracting..."
         threading.Thread(target=self.repack_mgr._post_process_worker, args=(grp,), daemon=True).start()
@@ -979,10 +985,12 @@ class MainWindow(QMainWindow):
         url = data.get("url", "")
         fname = data.get("filename")
         options = {}
-        if data.get("cookies"):
-            options["header"] = f"Cookie: {data['cookies']}"
-        if data.get("referrer"):
-            options["referer"] = data["referrer"]
+        raw_cookies = str(data.get("cookies") or "").replace("\r", "").replace("\n", "").strip()
+        if raw_cookies:
+            options["header"] = f"Cookie: {raw_cookies}"
+        raw_referrer = str(data.get("referrer") or "").replace("\r", "").replace("\n", "").strip()
+        if raw_referrer:
+            options["referer"] = raw_referrer
 
         try:
             dl = self.ctrl.add(url, download_dir=self.last_download_dir, options=options)
@@ -990,7 +998,8 @@ class MainWindow(QMainWindow):
             self._source_urls[dl.gid] = url
             self._persist_session()
             send_notification("Caught from Browser", fname or dl.name, APP_NAME, tray_icon=self.tray)
-            self._restore_from_tray()
+            if not self.isVisible():
+                self._restore_from_tray()
             result["ok"] = True
             result["msg"] = f"queued:{dl.gid}"
         except Exception as e:
@@ -1038,6 +1047,10 @@ class MainWindow(QMainWindow):
     # ── Graceful Teardown ───────────────────────────────────────────────
 
     def closeEvent(self, event):
+        if getattr(self, "_shutdown_done", False):
+            event.accept()
+            return
+        self._shutdown_done = True
         try:
             self._persist_session()
         except Exception:
@@ -1124,6 +1137,7 @@ def main():
         logger.warning("styles.qss not found at %s", qss_path)
 
     window = MainWindow(mono_family=mono_family)
+    app.aboutToQuit.connect(window.close)
     app.open_uri_requested.connect(window.queue_external_uri)
     window.show()
 

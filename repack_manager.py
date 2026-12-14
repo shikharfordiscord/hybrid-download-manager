@@ -18,6 +18,7 @@ import hashlib
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,27 @@ RE_PART_PATTERNS = [
     re.compile(r"^(?P<base>.+?)\.z(?P<num>\d{2,3})$", re.IGNORECASE),
 ]
 
+NON_ARCHIVE_EXTS = {
+    "mkv", "mp4", "avi", "mov", "webm",
+    "mp3", "flac", "wav",
+    "pdf", "epub",
+    "jpg", "jpeg", "png",
+}
+
+
+def _archive_family(filename: str, ext: str) -> str:
+    """Classify an archive filename into its container family so mixed types don't merge."""
+    e = (ext or "").lower()
+    if e == "rar" or re.search(r"\.r\d{2,3}$", filename, re.I):
+        return "rar"
+    if e == "zip" or re.search(r"\.z\d{2,3}$", filename, re.I):
+        return "zip"
+    if e == "7z" or re.search(r"\.7z\.\d{3,4}$", filename, re.I):
+        return "7z"
+    if re.search(r"\.\d{3,4}$", filename):
+        return "split"
+    return e or "other"
+
 
 def extract_filename_from_url(url: str) -> str:
     """Extract and unquote filename from URL or file path."""
@@ -63,8 +85,12 @@ def extract_filename_from_url(url: str) -> str:
 def parse_multipart_name(filename: str) -> tuple[str, int, str]:
     """
     Parses a filename into (base_name, part_number, extension).
-    If not recognized as multi-part, returns (stem, 1, ext).
+    If not recognized as multi-part (or matches a non-archive media/doc ext), returns (stem, 1, ext).
     """
+    suffix = Path(filename).suffix.lstrip(".").lower()
+    if suffix in NON_ARCHIVE_EXTS:
+        return Path(filename).stem, 1, suffix
+
     for pat in RE_PART_PATTERNS:
         m = pat.match(filename)
         if m:
@@ -208,42 +234,47 @@ class RepackManager:
     def parse_links_blob(self, raw_text: str) -> dict[str, list[dict]]:
         """
         Takes raw multi-line pasted text (containing 1 to 100+ URLs or file paths),
-        extracts valid URLs/paths, and groups them automatically by base archive name.
+        extracts valid URLs/paths, and groups them automatically by base archive name
+        and container family.
 
         Returns:
-            dict mapping base_group_name -> list of {"url": url, "filename": name, "part": num}
+            dict mapping group_name -> list of {"url": url, "filename": name, "part": num, "ext": ext}
         """
         lines = [line.strip() for line in raw_text.strip().splitlines() if line.strip()]
-        clusters: dict[str, list[dict]] = {}
+        grouped: dict[tuple[str, str], list[dict]] = {}
+        families_by_base: dict[str, set[str]] = {}
 
         for line in lines:
-            # Handle potential markdown links or quote wrappers
             clean_line = line.strip("<>\"' \t")
             if not clean_line:
                 continue
 
-            # Extract filename
             filename = extract_filename_from_url(clean_line)
             if not filename:
                 continue
 
             base, part_num, ext = parse_multipart_name(filename)
-            # Normalize group name
             clean_base = re.sub(r"[._-]+", " ", base).strip().title()
+            family = _archive_family(filename, ext)
 
-            if clean_base not in clusters:
-                clusters[clean_base] = []
-
-            clusters[clean_base].append({
+            key = (clean_base, family)
+            grouped.setdefault(key, []).append({
                 "url": clean_line,
                 "filename": filename,
                 "part": part_num,
-                "ext": ext
+                "ext": ext,
             })
+            families_by_base.setdefault(clean_base, set()).add(family)
 
-        # Sort each group by part number
-        for base in clusters:
-            clusters[base].sort(key=lambda item: item["part"])
+        clusters: dict[str, list[dict]] = {}
+        for (clean_base, family), items in grouped.items():
+            items.sort(key=lambda item: item["part"])
+            out_key = (
+                f"{clean_base} ({family.upper()})"
+                if len(families_by_base.get(clean_base, ())) > 1
+                else clean_base
+            )
+            clusters[out_key] = items
 
         return clusters
 
@@ -263,7 +294,9 @@ class RepackManager:
 
         ext_dest = Path(extract_dir or dest / "_extracted").expanduser().resolve() if auto_extract else None
 
-        group_id = hashlib.md5(f"{title}_{len(link_items)}_{dest}".encode()).hexdigest()[:10]
+        group_id = hashlib.md5(
+            f"{title}_{len(link_items)}_{dest}_{secrets.token_hex(4)}".encode()
+        ).hexdigest()[:10]
 
         parts = [
             RepackPart(
@@ -363,6 +396,67 @@ class RepackManager:
                 except Exception as e:
                     logger.warning("Could not restore repack group: %s", e)
 
+    def rebind_restored_downloads(self, all_stats: list) -> None:
+        """
+        Reconcile restored RepackPart entries against fresh aria2 GIDs after restart.
+        Matches by GID first, then by resolved file path.
+        """
+        stats_by_gid = {s.gid: s for s in all_stats}
+        stats_by_path: dict[str, object] = {}
+        for s in all_stats:
+            for f in (s.files or []):
+                try:
+                    stats_by_path[str(Path(f).resolve())] = s
+                except Exception:
+                    pass
+
+        with self._lock:
+            for group in self.groups.values():
+                for part in group.parts:
+                    if part.completed:
+                        continue
+
+                    if part.gid and part.gid in stats_by_gid:
+                        st = stats_by_gid[part.gid]
+                        if st.is_complete:
+                            part.completed = True
+                            part.file_path = (
+                                Path(st.files[0]) if st.files else (group.download_dir / part.filename)
+                            )
+                        continue
+
+                    matched = None
+                    matched_cand = None
+                    candidates = [p for p in (part.file_path, group.download_dir / part.filename) if p is not None]
+                    for cand in candidates:
+                        try:
+                            resolved_key = str(cand.resolve())
+                        except Exception:
+                            continue
+                        if resolved_key in stats_by_path:
+                            matched = stats_by_path[resolved_key]
+                            matched_cand = cand
+                            break
+
+                    if matched is not None:
+                        part.gid = matched.gid
+                        if matched.is_complete:
+                            part.completed = True
+                            part.file_path = Path(matched.files[0]) if matched.files else matched_cand
+                    else:
+                        part.gid = None
+
+                if group.status == RepackStatus.DOWNLOADING:
+                    if group.completed_parts == group.total_parts and group.total_parts > 0:
+                        self._on_all_parts_downloaded(group)
+                    elif group.sequential:
+                        if not any((not p.completed and p.gid is not None) for p in group.parts):
+                            self._queue_next_part(group)
+                    else:
+                        for part in group.parts:
+                            if not part.completed and part.gid is None:
+                                self._dispatch_part(group, part)
+
     # ── Queue Execution ────────────────────────────────────────────────
 
     def start_group(self, group_id: str) -> None:
@@ -437,7 +531,9 @@ class RepackManager:
                                 return
                             else:
                                 all_done = False
-                        except Exception:
+                        except Exception as e:
+                            if "not found" in str(e).lower():
+                                part.gid = None
                             all_done = False
                     else:
                         all_done = False
@@ -565,7 +661,8 @@ class RepackManager:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         logger.info("Extracting %s -> %s using %s", first_file.name, out_dir, self._seven_zip_bin)
-        group.status_message = f"Extracting {first_file.name}..."
+        with self._lock:
+            group.status_message = f"Extracting {first_file.name}..."
 
         # Run 7z extraction: x = extract with full paths, -y = assume yes on all queries, -o = out dir
         if "7z" in Path(self._seven_zip_bin).name:
@@ -588,7 +685,8 @@ class RepackManager:
             raise RuntimeError(f"Extraction failed with exit code {proc.returncode}:\n{stderr or stdout}")
 
         logger.info("Extraction complete for %s", group.title)
-        group.extraction_progress = 100.0
+        with self._lock:
+            group.extraction_progress = 100.0
 
     @staticmethod
     def _find_first_part(group: RepackGroup) -> Optional[Path]:
