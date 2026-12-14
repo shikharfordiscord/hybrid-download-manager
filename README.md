@@ -192,11 +192,11 @@ Output: `dist/hydownload managers/` (run `hydownload managers.exe` inside)
 
 ### Automated Releases
 
-Pushing a version tag (matching `APP_VERSION` in `app_state.py`, e.g. `v3.2.0`) triggers GitHub Actions to run tests and build both platforms automatically:
+Pushing a version tag (matching `APP_VERSION` in `app_state.py`, e.g. `v3.2.1`) triggers GitHub Actions to run tests and build both platforms automatically:
 
 ```bash
-git tag v3.2.0
-git push origin v3.2.0
+git tag v3.2.1
+git push origin v3.2.1
 ```
 
 The CI workflow (`.github/workflows/release.yml`) runs `pytest`, builds on `macos-latest` (arm64) and `windows-latest` (x64) in parallel, and publishes a GitHub Release with both ZIPs and `SHA256SUMS.txt`.

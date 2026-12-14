@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 APP_NAME = "hydownload managers"
 DISPLAY_TITLE = "HyDownload Manager"
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.2.1"
 
 DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads" / "hydownload managers"
 STATE_DIR = Path.home() / ".aria2"
