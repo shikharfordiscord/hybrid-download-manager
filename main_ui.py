@@ -1,12 +1,10 @@
 """
 main_ui.py — HyDownload Manager Workstation Interface
 ======================================================
-Cross-platform PyQt6 workstation GUI (macOS & Windows) combining:
-  1. Left Navigation Sidebar (categories with live count badges + aria2c RPC card)
-  2. Top Action Toolbar (+ Add URL / Magnet CTA, Queue Controls, Sleep Guard, Browser Catcher :6801)
-  3. Center Transfer Queue Tree (HTTP 16x, Torrents, & collapsible Split Archive batches)
-  4. Collapsible Bottom Inspector Panel (Throughput Telemetry sparkline + 16-Chunk Map)
-  5. Global Tabular Monospace Status Bar
+Cross-platform PyQt6 workstation GUI (macOS & Windows) wired to:
+  - app_state.py (persisted settings, pairing token, session state, clipboard URL parser)
+  - queue_manager.py (mixed-paste partitioning, category filtering, incremental tree sync)
+  - ui_components.py (QSS theme widgets, bitfield chunk map, sparkline, dialogs)
 """
 
 from __future__ import annotations
@@ -19,7 +17,6 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Optional
 
 from PyQt6.QtCore import (
     QEvent,
@@ -42,6 +39,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -53,11 +51,21 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QSystemTrayIcon,
     QTreeWidget,
-    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from app_state import (
+    APP_NAME,
+    APP_VERSION,
+    DISPLAY_TITLE,
+    get_or_create_pairing_token,
+    is_clipboard_download_url,
+    load_last_download_dir,
+    load_session_state,
+    save_last_download_dir,
+    save_session_state,
+)
 from browser_interceptor import BrowserInterceptorServer
 from download_controller import DownloadController, DownloadStats
 from engine_manager import Aria2Engine, Aria2EngineError
@@ -71,19 +79,21 @@ from platform_service import (
     reveal_in_file_manager,
     send_notification,
 )
-from repack_manager import RepackGroup, RepackManager, RepackStatus
+from queue_manager import (
+    COL_ETA,
+    COL_NAME,
+    COL_PROGRESS,
+    COL_SIZE,
+    COL_SPEED,
+    partition_pasted_links,
+    sync_transfer_tree,
+)
+from repack_manager import RepackManager, RepackStatus
 from ui_components import (
     COLOR_BLUE,
-    COLOR_MUTED,
     COLOR_TEXT,
-    COLOR_VERDIGRIS,
-    ROLE_ETA_BADGE,
     ROLE_ID,
-    ROLE_IS_COMPLETE,
     ROLE_KIND,
-    ROLE_PROGRESS,
-    ROLE_PROTOCOL,
-    ROLE_STATUS_RAW,
     AddDownloadDialog,
     ChunkMapWidget,
     DownloadDetailsDialog,
@@ -97,55 +107,7 @@ from ui_components import (
 )
 
 logger = logging.getLogger(__name__)
-
-APP_NAME = "hydownload managers"
-DISPLAY_TITLE = "HyDownload Manager"
-APP_VERSION = "3.1.0"
-DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads" / "hydownload managers"
-SETTINGS_FILE = Path.home() / ".aria2" / "hydownload_settings.json"
-
 QUEUE_COLUMNS = ["Name", "Size", "Speed", "ETA", "Progress"]
-COL_NAME = 0
-COL_SIZE = 1
-COL_SPEED = 2
-COL_ETA = 3
-COL_PROGRESS = 4
-
-
-# ════════════════════════════════════════════════════════════════════════
-#  Settings Persistence
-# ════════════════════════════════════════════════════════════════════════
-
-def load_last_download_dir() -> Path:
-    """Load the last user-chosen download directory, falling back to DEFAULT_DOWNLOAD_DIR."""
-    try:
-        if SETTINGS_FILE.is_file():
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            saved = data.get("last_download_dir")
-            if saved:
-                return Path(saved).expanduser()
-    except Exception as e:
-        logger.debug("Could not load settings: %s", e)
-    return DEFAULT_DOWNLOAD_DIR
-
-
-def save_last_download_dir(path: str | Path) -> None:
-    """Persist the last user-chosen download directory."""
-    try:
-        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        data = {}
-        if SETTINGS_FILE.is_file():
-            try:
-                with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                data = {}
-        data["last_download_dir"] = str(Path(path).expanduser().resolve())
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-    except Exception as e:
-        logger.debug("Could not save settings: %s", e)
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -155,7 +117,7 @@ def save_last_download_dir(path: str | Path) -> None:
 class BackgroundPoller(QThread):
     """Thread-safe polling worker streaming aria2 stats & repack state to the UI."""
 
-    stats_updated = pyqtSignal(list, dict)  # (all_stats, global_stats)
+    stats_updated = pyqtSignal(list, dict)
 
     def __init__(self, controller: DownloadController, repack_mgr: RepackManager, interval_ms: int = 600):
         super().__init__()
@@ -196,6 +158,9 @@ class BackgroundPoller(QThread):
 class MainWindow(QMainWindow):
     """HyDownload Manager — Cross-Platform Workstation Window."""
 
+    # Emitted from the HTTP server thread; handled synchronously on the Qt main thread
+    browser_download = pyqtSignal(dict, object, object)
+
     def __init__(self, mono_family: str):
         super().__init__()
         self.mono_family = mono_family
@@ -203,9 +168,11 @@ class MainWindow(QMainWindow):
         self.resize(1160, 720)
         self.setMinimumSize(940, 580)
 
-        # 1. Load persisted download path & start aria2c engine
+        # 1. Load persisted download path, pairing token, and start aria2c with per-launch RPC secret
         self.last_download_dir: Path = load_last_download_dir()
         self.last_download_dir.mkdir(parents=True, exist_ok=True)
+        self.pairing_token: str = get_or_create_pairing_token()
+
         try:
             self.engine = Aria2Engine(download_dir=self.last_download_dir, connections=16, splits=16).start()
         except Aria2EngineError as e:
@@ -218,18 +185,24 @@ class MainWindow(QMainWindow):
         self.clipboard_enabled = True
         self.known_clipboard_text = ""
 
+        # Restore persisted queue metadata & archive groups
+        session = load_session_state()
+        self.gids_order: list[str] = list(session.get("gids_order", []))
+        self._source_urls: dict[str, str] = dict(session.get("source_urls", {}))
+        self.repack_mgr.load_serialized(session.get("repack_groups", []))
+
         self.last_completed_gids: set[str] = set()
-        self.gids_order: list[str] = []
         self._latest_stats: dict[str, DownloadStats] = {}
-        self._source_urls: dict[str, str] = {}
         self._active_category: str = "all"
         self._inspector_collapsed: bool = False
         self._last_inspector_sizes: list[int] = [420, 175]
 
-        # 2. Browser Interceptor HTTP Server (:6801)
+        # 2. Wire thread-safe browser download signal & start authenticated listener
+        self.browser_download.connect(self._handle_browser_download)
         self.interceptor = BrowserInterceptorServer(
             port=6801,
             on_download=self._on_browser_interception,
+            pairing_token=self.pairing_token,
         ).start()
 
         # 3. Build Workstation Layout
@@ -247,7 +220,7 @@ class MainWindow(QMainWindow):
         self.clipboard_timer.timeout.connect(self._check_clipboard)
         self.clipboard_timer.start(1500)
 
-    # ── Menu Shortcuts (native macOS/Windows accelerators) ───────────────
+    # ── Menu Shortcuts ──────────────────────────────────────────────────
 
     def _build_menu_actions(self):
         mb = self.menuBar()
@@ -293,10 +266,8 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # Left Navigation Sidebar (210px fixed, #798478 Grey Olive)
         root_layout.addWidget(self._build_sidebar())
 
-        # Right Workstation Column (#08090A Deep Black)
         right_col = QWidget()
         right_layout = QVBoxLayout(right_col)
         right_layout.setContentsMargins(0, 0, 0, 0)
@@ -304,7 +275,6 @@ class MainWindow(QMainWindow):
 
         right_layout.addWidget(self._build_top_toolbar())
 
-        # Center Queue + Collapsible Bottom Inspector inside QSplitter
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.addWidget(self._build_transfer_tree())
@@ -334,14 +304,13 @@ class MainWindow(QMainWindow):
         vbox.addWidget(title)
 
         self._nav_buttons: dict[str, SidebarNavButton] = {}
-        categories = [
+        for key, label, icon_kind in [
             ("all", "All Transfers", "all"),
             ("downloading", "Downloading", "download"),
             ("torrents", "Seeding / Torrents", "upload"),
             ("archives", "Split Archives", "folder"),
             ("completed", "Completed", "check"),
-        ]
-        for key, label, icon_kind in categories:
+        ]:
             btn = SidebarNavButton(key, label, icon_kind)
             btn.clicked.connect(self._on_category_selected)
             self._nav_buttons[key] = btn
@@ -350,7 +319,6 @@ class MainWindow(QMainWindow):
         self._nav_buttons["all"].set_active(True)
         vbox.addStretch(1)
 
-        # Bottom Engine Telemetry Card (#1B998B Verdigris)
         rpc_card = QFrame()
         rpc_card.setObjectName("RpcStatusCard")
         rpc_layout = QVBoxLayout(rpc_card)
@@ -398,7 +366,6 @@ class MainWindow(QMainWindow):
 
         hbox.addStretch(1)
 
-        # Queue control outline icon buttons
         for icon_kind, tip, slot in [
             ("play", "Start / Resume Selected", self._on_resume_selected),
             ("pause", "Pause Selected", self._on_pause_selected),
@@ -415,7 +382,6 @@ class MainWindow(QMainWindow):
             b.clicked.connect(slot)
             hbox.addWidget(b)
 
-        # Sleep Guard toggle pill
         self.btn_sleep_guard = QPushButton("Sleep Guard: ON")
         self.btn_sleep_guard.setObjectName("SleepGuardBtn")
         self.btn_sleep_guard.setCheckable(True)
@@ -425,14 +391,13 @@ class MainWindow(QMainWindow):
         self.btn_sleep_guard.toggled.connect(self._on_sleep_guard_toggled)
         hbox.addWidget(self.btn_sleep_guard)
 
-        # Browser Catcher :6801 status pill
         online = self.interceptor.is_running
         pill_text = f"● Browser Catcher :{self.interceptor.port}" if online else "○ Catcher Offline"
         self.btn_interceptor = QPushButton(pill_text)
         self.btn_interceptor.setObjectName("InterceptorPill")
         self.btn_interceptor.setProperty("online", "true" if online else "false")
         self.btn_interceptor.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_interceptor.setToolTip("Click to view Browser Extension setup")
+        self.btn_interceptor.setToolTip("Click to view Browser Extension & Pairing Token")
         self.btn_interceptor.clicked.connect(self._on_open_settings)
         hbox.addWidget(self.btn_interceptor)
 
@@ -479,7 +444,6 @@ class MainWindow(QMainWindow):
         vbox.setContentsMargins(14, 6, 14, 10)
         vbox.setSpacing(8)
 
-        # Header row with collapse chevron
         hdr = QWidget()
         hdr.setObjectName("InspectorHeader")
         hdr.setFixedHeight(24)
@@ -500,13 +464,11 @@ class MainWindow(QMainWindow):
         h_layout.addWidget(self.btn_toggle_inspector)
         vbox.addWidget(hdr)
 
-        # Two cards side by side
         self.inspector_body = QWidget()
         cards_row = QHBoxLayout(self.inspector_body)
         cards_row.setContentsMargins(0, 0, 0, 0)
         cards_row.setSpacing(12)
 
-        # Left Card: Throughput Telemetry
         left_card = QFrame()
         left_card.setObjectName("TelemetryCard")
         l_vbox = QVBoxLayout(left_card)
@@ -519,13 +481,12 @@ class MainWindow(QMainWindow):
         l_vbox.addWidget(self.sparkline, stretch=1)
         cards_row.addWidget(left_card, stretch=1)
 
-        # Right Card: Connection Chunk Map + Archive Hash/Extract info
         right_card = QFrame()
         right_card.setObjectName("TelemetryCard")
         r_vbox = QVBoxLayout(right_card)
         r_vbox.setContentsMargins(12, 10, 12, 10)
         r_vbox.setSpacing(6)
-        self.lbl_chunk_title = QLabel("Connection Chunk Map")
+        self.lbl_chunk_title = QLabel("Transfer Progress Bar")
         self.lbl_chunk_title.setObjectName("CardTitle")
         r_vbox.addWidget(self.lbl_chunk_title)
         self.chunk_map = ChunkMapWidget()
@@ -633,6 +594,13 @@ class MainWindow(QMainWindow):
         self.sleep_preventer.enabled = checked
         self.btn_sleep_guard.setText("Sleep Guard: ON" if checked else "Sleep Guard: OFF")
 
+    def _persist_session(self):
+        save_session_state(
+            self.gids_order,
+            self._source_urls,
+            self.repack_mgr.to_serializable(),
+        )
+
     # ── Add Downloads / Settings Slots ──────────────────────────────────
 
     @pyqtSlot()
@@ -660,22 +628,20 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Invalid Folder", str(e))
             return
 
-        if dlg.is_multipart_batch():
-            clusters = self.repack_mgr.parse_links_blob(raw)
-            for title, items in clusters.items():
-                grp = self.repack_mgr.create_group(
-                    title=title,
-                    link_items=items,
-                    download_dir=folder_path / title,
-                    auto_extract=dlg.chk_auto_extract.isChecked(),
-                    auto_verify=dlg.chk_auto_verify.isChecked(),
-                    sequential=dlg.chk_sequential.isChecked(),
-                )
-                self.repack_mgr.start_group(grp.group_id)
-            self._rebuild_tree()
-            return
+        archive_clusters, single_urls = partition_pasted_links(raw, self.repack_mgr)
 
-        for line in [l.strip() for l in raw.splitlines() if l.strip()]:
+        for title, items in archive_clusters.items():
+            grp = self.repack_mgr.create_group(
+                title=title,
+                link_items=items,
+                download_dir=folder_path / title,
+                auto_extract=dlg.chk_auto_extract.isChecked(),
+                auto_verify=dlg.chk_auto_verify.isChecked(),
+                sequential=dlg.chk_sequential.isChecked(),
+            )
+            self.repack_mgr.start_group(grp.group_id)
+
+        for line in single_urls:
             try:
                 dl = self.ctrl.add(line, download_dir=folder_path)
                 self.gids_order.append(dl.gid)
@@ -683,9 +649,11 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 QMessageBox.critical(self, "Add Failed", f"{line[:60]}:\n{e}")
 
+        self._persist_session()
+        self._rebuild_tree()
+
     @pyqtSlot()
     def _on_open_torrent(self):
-        from PyQt6.QtWidgets import QFileDialog
         path, _ = QFileDialog.getOpenFileName(self, "Select .torrent File", "", "Torrent Files (*.torrent);;All (*)")
         if path:
             self._on_add_download_dialog(initial_url=path)
@@ -697,6 +665,7 @@ class MainWindow(QMainWindow):
             download_dir=self.last_download_dir,
             clipboard_enabled=self.clipboard_enabled,
             sleep_enabled=self.sleep_preventer.enabled,
+            pairing_token=self.pairing_token,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             new_dir = dlg.dir_field.text().strip()
@@ -711,7 +680,6 @@ class MainWindow(QMainWindow):
     # ── Selection & Queue Controls ──────────────────────────────────────
 
     def _selected_items(self) -> list[tuple[str, str]]:
-        """Return list of (kind, item_id) for selected tree rows."""
         out: list[tuple[str, str]] = []
         for it in self.tree.selectedItems():
             kind = it.data(0, ROLE_KIND)
@@ -722,11 +690,12 @@ class MainWindow(QMainWindow):
 
     def _selected_gids(self) -> list[str]:
         gids: list[str] = []
+        groups_by_id = {g.group_id: g for g in self.repack_mgr.get_groups_snapshot()}
         for kind, item_id in self._selected_items():
             if kind == "download":
                 gids.append(item_id)
             elif kind == "repack_group":
-                grp = self.repack_mgr.groups.get(item_id)
+                grp = groups_by_id.get(item_id)
                 if grp:
                     gids.extend([p.gid for p in grp.parts if p.gid])
         return gids
@@ -762,8 +731,10 @@ class MainWindow(QMainWindow):
                     pass
                 if item_id in self.gids_order:
                     self.gids_order.remove(item_id)
+                self._source_urls.pop(item_id, None)
             elif kind == "repack_group":
-                grp = self.repack_mgr.groups.pop(item_id, None)
+                with self.repack_mgr._lock:
+                    grp = self.repack_mgr.groups.pop(item_id, None)
                 if grp:
                     for p in grp.parts:
                         if p.gid:
@@ -771,6 +742,7 @@ class MainWindow(QMainWindow):
                                 self.ctrl.cancel(p.gid)
                             except Exception:
                                 pass
+        self._persist_session()
         self._rebuild_tree()
 
     def _resolve_selected_path(self) -> Path:
@@ -782,7 +754,7 @@ class MainWindow(QMainWindow):
                 if st and st.files:
                     return Path(st.files[0])
             elif kind == "repack_group":
-                grp = self.repack_mgr.groups.get(item_id)
+                grp = next((g for g in self.repack_mgr.get_groups_snapshot() if g.group_id == item_id), None)
                 if grp:
                     return grp.extract_dir if (grp.extract_dir and grp.extract_dir.exists()) else grp.download_dir
         return self.last_download_dir
@@ -815,16 +787,17 @@ class MainWindow(QMainWindow):
             text = self._source_urls.get(item_id) or item_id
             QApplication.clipboard().setText(text)
         elif kind == "repack_group":
-            grp = self.repack_mgr.groups.get(item_id)
+            grp = next((g for g in self.repack_mgr.get_groups_snapshot() if g.group_id == item_id), None)
             if grp:
                 QApplication.clipboard().setText("\n".join(p.url for p in grp.parts))
 
     def _on_force_extract_group(self, group_id: str):
-        grp = self.repack_mgr.groups.get(group_id)
-        if not grp:
-            return
-        grp.status = RepackStatus.EXTRACTING
-        grp.status_message = "Extracting..."
+        with self.repack_mgr._lock:
+            grp = self.repack_mgr.groups.get(group_id)
+            if not grp:
+                return
+            grp.status = RepackStatus.EXTRACTING
+            grp.status_message = "Extracting..."
         threading.Thread(target=self.repack_mgr._post_process_worker, args=(grp,), daemon=True).start()
 
     def _on_tree_context_menu(self, pos):
@@ -859,9 +832,9 @@ class MainWindow(QMainWindow):
 
     # ── Live Stats Synchronization (Thread-Safe Slot) ───────────────────
 
-    def _repack_gids(self) -> set[str]:
+    def _repack_gids(self, groups: list) -> set[str]:
         gids: set[str] = set()
-        for grp in self.repack_mgr.groups.values():
+        for grp in groups:
             for p in grp.parts:
                 if p.gid:
                     gids.add(p.gid)
@@ -869,7 +842,8 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(list, dict)
     def _on_stats_updated(self, all_stats: list[DownloadStats], global_stats: dict):
-        # 1. Track followed downloads from magnet metadata tasks
+        groups = self.repack_mgr.get_groups_snapshot()
+
         meta_replaced: set[str] = set()
         for s in all_stats:
             if s.is_metadata and s.followed_by:
@@ -879,7 +853,7 @@ class MainWindow(QMainWindow):
                         idx = self.gids_order.index(s.gid)
                         self.gids_order[idx] = target_gid
 
-        repack_gids = self._repack_gids()
+        repack_gids = self._repack_gids(groups)
         existing_gids = set(self.gids_order)
         for s in all_stats:
             if s.gid in meta_replaced or s.gid in repack_gids:
@@ -896,10 +870,7 @@ class MainWindow(QMainWindow):
         self.gids_order = [g for g in self.gids_order if g not in meta_replaced and g not in repack_gids]
         self._latest_stats = {s.gid: s for s in all_stats}
 
-        # 2. Update Sidebar Category Counts
         standalone = [self._latest_stats[g] for g in self.gids_order if g in self._latest_stats]
-        groups = list(self.repack_mgr.groups.values())
-
         cnt_all = len(standalone) + len(groups)
         cnt_dl = sum(1 for s in standalone if s.is_active) + sum(
             1 for g in groups if g.status in (RepackStatus.DOWNLOADING, RepackStatus.VERIFYING, RepackStatus.EXTRACTING)
@@ -916,10 +887,8 @@ class MainWindow(QMainWindow):
         self._nav_buttons["archives"].set_count(cnt_arch)
         self._nav_buttons["completed"].set_count(cnt_done)
 
-        # 3. Sync Tree Rows
-        self._rebuild_tree()
+        self._rebuild_tree(groups)
 
-        # 4. Global Status Bar, Sparkline, Inspector & Sleep Guard
         dl_bps = float(global_stats.get("download_speed", 0))
         ul_bps = float(global_stats.get("upload_speed", 0))
         dl_str = DownloadStats._humanize_speed(int(dl_bps))
@@ -934,193 +903,39 @@ class MainWindow(QMainWindow):
         self._refresh_inspector_panel()
         self.sleep_preventer.sync_with_download_count(active_n)
 
-    def _matches_filter(self, kind: str, obj) -> bool:
-        cat = self._active_category
-        if cat == "all":
-            return True
-        if kind == "download":
-            s: DownloadStats = obj
-            if cat == "downloading":
-                return s.is_active
-            if cat == "torrents":
-                return s.num_peers > 0 or s.num_seeders > 0 or s.is_metadata
-            if cat == "archives":
-                return False
-            if cat == "completed":
-                return s.is_complete
-        else:
-            g: RepackGroup = obj
-            if cat == "downloading":
-                return g.status in (RepackStatus.DOWNLOADING, RepackStatus.VERIFYING, RepackStatus.EXTRACTING)
-            if cat == "torrents":
-                return False
-            if cat == "archives":
-                return True
-            if cat == "completed":
-                return g.status == RepackStatus.COMPLETED
-        return True
-
-    def _rebuild_tree(self):
-        """Incrementally syncs QTreeWidget items without losing selection or expansion state."""
-        desired: list[tuple[str, str, object]] = []
-        for gid in self.gids_order:
-            s = self._latest_stats.get(gid)
-            if s and self._matches_filter("download", s):
-                desired.append(("download", gid, s))
-        for grp in self.repack_mgr.groups.values():
-            if self._matches_filter("repack_group", grp):
-                desired.append(("repack_group", grp.group_id, grp))
-
-        # Check if top-level keys match existing tree structure
-        existing_keys = [
-            (self.tree.topLevelItem(i).data(0, ROLE_KIND), self.tree.topLevelItem(i).data(0, ROLE_ID))
-            for i in range(self.tree.topLevelItemCount())
-        ]
-        target_keys = [(k, i) for k, i, _ in desired]
-
-        if existing_keys != target_keys:
-            expanded_groups = {
-                self.tree.topLevelItem(i).data(0, ROLE_ID)
-                for i in range(self.tree.topLevelItemCount())
-                if self.tree.topLevelItem(i).isExpanded()
-            }
-            selected_keys = set(self._selected_items())
-
-            self.tree.blockSignals(True)
-            self.tree.clear()
-            for kind, item_id, obj in desired:
-                top = QTreeWidgetItem()
-                top.setData(0, ROLE_KIND, kind)
-                top.setData(0, ROLE_ID, item_id)
-                self.tree.addTopLevelItem(top)
-                if kind == "repack_group":
-                    grp: RepackGroup = obj
-                    for part in grp.parts:
-                        child = QTreeWidgetItem()
-                        child.setData(0, ROLE_KIND, "repack_part")
-                        child.setData(0, ROLE_ID, part.gid or part.filename)
-                        top.addChild(child)
-                    top.setExpanded(item_id in expanded_groups or grp.status != RepackStatus.COMPLETED)
-                if (kind, item_id) in selected_keys:
-                    top.setSelected(True)
-            self.tree.blockSignals(False)
-
-        # Update item data in place
-        for idx, (kind, item_id, obj) in enumerate(desired):
-            top = self.tree.topLevelItem(idx)
-            if not top:
-                continue
-            if kind == "download":
-                self._populate_download_item(top, obj)
-            else:
-                self._populate_repack_item(top, obj)
-
-    def _populate_download_item(self, item: QTreeWidgetItem, s: DownloadStats):
-        is_torrent = s.num_peers > 0 or s.num_seeders > 0 or s.is_metadata or s.name.endswith(".torrent")
-        proto = "TORRENT" if is_torrent else "HTTP 16x"
-        item.setText(COL_NAME, s.name)
-        item.setText(COL_SIZE, "Fetching..." if (s.is_metadata and s.total_bytes == 0) else s.total_human)
-        item.setText(COL_SPEED, "0 B/s" if s.is_complete else s.download_speed_human)
-
-        badge = ""
-        if s.is_metadata:
-            badge = "Fetching Metadata"
-        elif s.status == "paused":
-            badge = "Paused"
-        elif s.is_error:
-            badge = "Error"
-        elif s.status == "waiting":
-            badge = "Waiting"
-
-        item.setText(COL_ETA, "" if (badge or s.is_complete) else s.eta_human)
-        pct = 0.0 if s.is_metadata else (100.0 if s.is_complete else s.progress)
-
-        item.setData(0, ROLE_PROTOCOL, proto)
-        item.setData(3, ROLE_ETA_BADGE, badge)
-        item.setData(3, ROLE_IS_COMPLETE, s.is_complete)
-        item.setData(3, ROLE_STATUS_RAW, s.status)
-        item.setData(4, ROLE_PROGRESS, pct)
-        item.setData(4, ROLE_IS_COMPLETE, s.is_complete)
-        item.setData(4, ROLE_PROTOCOL, proto)
-
-    def _populate_repack_item(self, top: QTreeWidgetItem, grp: RepackGroup):
-        total_b = 0
-        done_b = 0
-        cur_speed = 0
-        for p in grp.parts:
-            st = self._latest_stats.get(p.gid) if p.gid else None
-            if st:
-                total_b += st.total_bytes
-                done_b += st.completed_bytes
-                if not st.is_complete:
-                    cur_speed += st.download_speed
-
-        is_done = grp.status == RepackStatus.COMPLETED
-        badge = ""
-        if grp.status == RepackStatus.VERIFYING:
-            badge = "Verifying SHA-256"
-        elif grp.status == RepackStatus.EXTRACTING:
-            badge = "Extracting (7z)"
-        elif grp.status == RepackStatus.ERROR:
-            badge = "Error"
-        elif grp.status == RepackStatus.QUEUED:
-            badge = "Queued"
-
-        pct = (done_b / total_b * 100.0) if total_b > 0 else grp.overall_progress
-        if is_done:
-            pct = 100.0
-
-        top.setText(COL_NAME, f"{grp.title} (Archive Batch)")
-        top.setText(COL_SIZE, DownloadStats._humanize_bytes(total_b) if total_b > 0 else f"{grp.total_parts} parts")
-        top.setText(COL_SPEED, "0 KB/s" if (is_done or cur_speed == 0) else DownloadStats._humanize_speed(cur_speed))
-        top.setText(COL_ETA, "")
-
-        top.setData(0, ROLE_PROTOCOL, "ARCHIVE")
-        top.setData(3, ROLE_ETA_BADGE, badge)
-        top.setData(3, ROLE_IS_COMPLETE, is_done)
-        top.setData(3, ROLE_STATUS_RAW, "error" if grp.status == RepackStatus.ERROR else "active")
-        top.setData(4, ROLE_PROGRESS, pct)
-        top.setData(4, ROLE_IS_COMPLETE, is_done)
-        top.setData(4, ROLE_PROTOCOL, "ARCHIVE")
-
-        # Child part rows
-        for idx, part in enumerate(grp.parts):
-            child = top.child(idx)
-            if not child:
-                continue
-            st = self._latest_stats.get(part.gid) if part.gid else None
-            p_done = part.completed or (st is not None and st.is_complete)
-            p_size = st.total_human if (st and st.total_bytes > 0) else "—"
-            p_spd = "" if (p_done or not st) else st.download_speed_human
-            p_pct = 100.0 if p_done else (st.progress if st else 0.0)
-
-            child.setText(COL_NAME, part.filename)
-            child.setText(COL_SIZE, p_size)
-            child.setText(COL_SPEED, p_spd)
-            child.setText(COL_ETA, "" if p_done else (st.eta_human if st else "Queued"))
-            child.setData(0, ROLE_PROTOCOL, "")
-            child.setData(3, ROLE_ETA_BADGE, "")
-            child.setData(3, ROLE_IS_COMPLETE, p_done)
-            child.setData(4, ROLE_PROGRESS, p_pct)
-            child.setData(4, ROLE_IS_COMPLETE, p_done)
+    def _rebuild_tree(self, groups=None):
+        if groups is None:
+            groups = self.repack_mgr.get_groups_snapshot()
+        sync_transfer_tree(
+            self.tree,
+            self.gids_order,
+            self._latest_stats,
+            groups,
+            self._active_category,
+            self._selected_items(),
+        )
 
     # ── Inspector Panel Refresh ─────────────────────────────────────────
 
     def _refresh_inspector_panel(self):
         sel = self._selected_items()
         self.lbl_archive_meta.setVisible(False)
+        groups = self.repack_mgr.get_groups_snapshot()
 
         if not sel:
-            # Show aggregate stats for active/latest transfer
             active = [s for s in self._latest_stats.values() if s.is_active]
             target = active[0] if active else (next(iter(self._latest_stats.values()), None))
             if target:
-                self.chunk_map.update_state(target.progress, target.connections, target.is_complete)
+                self.chunk_map.update_state(target.progress, target.connections, target.is_complete, target.bitfield)
+                self.lbl_chunk_title.setText(
+                    "Connection Chunk Map (Bitfield)" if self.chunk_map.has_real_bitfield else "Transfer Progress Bar"
+                )
                 avg_s = target.avg_speed_human if target.avg_speed > 0 else "0.0 B/s"
                 peak_s = target.max_speed_human if target.max_speed > 0 else "0.0 B/s"
                 self.lbl_telemetry_stats.setText(f"Average {avg_s}, Peak {peak_s}")
             else:
-                self.chunk_map.update_state(0.0, 0, False)
+                self.chunk_map.update_state(0.0, 0, False, "")
+                self.lbl_chunk_title.setText("Transfer Progress Bar")
                 self.lbl_telemetry_stats.setText("Average —, Peak —")
             return
 
@@ -1128,15 +943,19 @@ class MainWindow(QMainWindow):
         if kind == "download":
             st = self._latest_stats.get(item_id)
             if st:
-                self.chunk_map.update_state(st.progress, st.connections, st.is_complete)
+                self.chunk_map.update_state(st.progress, st.connections, st.is_complete, st.bitfield)
+                self.lbl_chunk_title.setText(
+                    "Connection Chunk Map (Bitfield)" if self.chunk_map.has_real_bitfield else "Transfer Progress Bar"
+                )
                 avg_s = st.avg_speed_human if st.avg_speed > 0 else "0.0 B/s"
                 peak_s = st.max_speed_human if st.max_speed > 0 else "0.0 B/s"
                 self.lbl_telemetry_stats.setText(f"Average {avg_s}, Peak {peak_s}")
         elif kind == "repack_group":
-            grp = self.repack_mgr.groups.get(item_id)
+            grp = next((g for g in groups if g.group_id == item_id), None)
             if grp:
                 done = grp.status == RepackStatus.COMPLETED
-                self.chunk_map.update_state(100.0 if done else grp.overall_progress, 16 if not done else 0, done)
+                self.chunk_map.update_state(100.0 if done else grp.overall_progress, 16 if not done else 0, done, "")
+                self.lbl_chunk_title.setText("Archive Batch Progress")
                 self.lbl_telemetry_stats.setText(
                     f"Parts: {grp.completed_parts}/{grp.total_parts}  |  Status: {grp.status_message}"
                 )
@@ -1145,17 +964,19 @@ class MainWindow(QMainWindow):
                 self.lbl_archive_meta.setText(f"{verify_txt}  •  7z Output: {ext}")
                 self.lbl_archive_meta.setVisible(True)
 
-    # ── Browser Interception & Clipboard Monitoring ─────────────────────
+    # ── Browser Interception (Thread-Safe Signal + Ack) & Clipboard ─────
 
-    def _on_browser_interception(self, data: dict):
-        url = data.get("url")
-        if not url:
-            return
-        logger.info("Interception event received: %s", url)
-        QTimer.singleShot(0, lambda: self._handle_browser_download(data))
+    def _on_browser_interception(self, data: dict) -> tuple[bool, str]:
+        """Called on HTTP server thread; waits synchronously for Qt main thread acceptance."""
+        ack = threading.Event()
+        result: dict = {"ok": False, "msg": "Timed out waiting for UI"}
+        self.browser_download.emit(data, ack, result)
+        ack.wait(timeout=5.0)
+        return bool(result.get("ok")), str(result.get("msg", ""))
 
-    def _handle_browser_download(self, data: dict):
-        url = data["url"]
+    @pyqtSlot(dict, object, object)
+    def _handle_browser_download(self, data: dict, ack: threading.Event, result: dict):
+        url = data.get("url", "")
         fname = data.get("filename")
         options = {}
         if data.get("cookies"):
@@ -1167,10 +988,17 @@ class MainWindow(QMainWindow):
             dl = self.ctrl.add(url, download_dir=self.last_download_dir, options=options)
             self.gids_order.append(dl.gid)
             self._source_urls[dl.gid] = url
+            self._persist_session()
             send_notification("Caught from Browser", fname or dl.name, APP_NAME, tray_icon=self.tray)
             self._restore_from_tray()
+            result["ok"] = True
+            result["msg"] = f"queued:{dl.gid}"
         except Exception as e:
             logger.error("Failed to add intercepted download: %s", e)
+            result["ok"] = False
+            result["msg"] = str(e)
+        finally:
+            ack.set()
 
     def _check_clipboard(self):
         if not self.clipboard_enabled:
@@ -1180,10 +1008,7 @@ class MainWindow(QMainWindow):
             return
         self.known_clipboard_text = text
 
-        if text.startswith("magnet:?") or (
-            text.startswith("http")
-            and any(text.lower().endswith(ext) for ext in (".torrent", ".rar", ".zip", ".7z", ".iso", ".dmg", ".part1.rar"))
-        ):
+        if is_clipboard_download_url(text):
             reply = QMessageBox.question(
                 self,
                 "Download Link Detected",
@@ -1203,6 +1028,7 @@ class MainWindow(QMainWindow):
             dl = self.ctrl.add(uri, download_dir=self.last_download_dir)
             self.gids_order.append(dl.gid)
             self._source_urls[dl.gid] = uri
+            self._persist_session()
             send_notification("Magnet / Torrent Added", dl.name, APP_NAME, tray_icon=self.tray)
             self._restore_from_tray()
         except Exception as e:
@@ -1212,6 +1038,10 @@ class MainWindow(QMainWindow):
     # ── Graceful Teardown ───────────────────────────────────────────────
 
     def closeEvent(self, event):
+        try:
+            self._persist_session()
+        except Exception:
+            pass
         for fn in (
             lambda: self.clipboard_timer.stop() if hasattr(self, "clipboard_timer") else None,
             lambda: self.tray.hide() if hasattr(self, "tray") else None,
@@ -1247,17 +1077,21 @@ class HyDownloadApplication(QApplication):
         return super().event(e)
 
 
-def _forward_to_running_instance(uri: str, port: int = 6801) -> bool:
-    """If HyDownload Manager is already running, forward the URI via HTTP :6801/add."""
+def _forward_to_running_instance(uri: str, token: str, port: int = 6801) -> bool:
+    """If HyDownload Manager is already running, forward the URI with the pairing token."""
     try:
         payload = json.dumps({"url": uri}).encode("utf-8")
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/add",
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "X-HyDownload-Token": token,
+                "X-HyDownload-Source": "cli",
+            },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -1271,8 +1105,8 @@ def main():
         if a.lower().startswith("magnet:") or a.lower().endswith(".torrent")
     ]
     if cli_uris:
-        forwarded_all = all(_forward_to_running_instance(u) for u in cli_uris)
-        if forwarded_all:
+        token = get_or_create_pairing_token()
+        if all(_forward_to_running_instance(u, token) for u in cli_uris):
             sys.exit(0)
 
     app = HyDownloadApplication(sys.argv)

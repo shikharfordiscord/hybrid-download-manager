@@ -84,11 +84,10 @@ class SleepPreventer:
     Windows — calls SetThreadExecutionState via ctypes.
     """
 
-    # Windows execution-state flags (from winbase.h)
+    # Windows execution-state flags (from winbase.h) — system sleep only (display may sleep)
     _ES_CONTINUOUS       = 0x80000000
     _ES_SYSTEM_REQUIRED  = 0x00000001
-    _ES_DISPLAY_REQUIRED = 0x00000002
-    _AWAKE_FLAGS = _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED
+    _AWAKE_FLAGS = _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED
 
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None   # macOS only
@@ -121,12 +120,18 @@ class SleepPreventer:
             return
         try:
             if IS_MACOS:
+                # -i: prevent system idle sleep
+                # -m: prevent disk idle sleep
+                # -s: prevent system sleep on AC power
+                # -w <pid>: exit automatically if this process exits/crashes
+                # (intentionally omit -d/-u so the display can still sleep normally)
                 self._proc = subprocess.Popen(
-                    ["caffeinate", "-d", "-i", "-m", "-u"],
+                    ["caffeinate", "-i", "-m", "-s", "-w", str(os.getpid())],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                logger.info("caffeinate active (pid=%d) — sleep prevented.", self._proc.pid)
+                logger.info("caffeinate active (pid=%d, watching=%d) — system sleep prevented.",
+                            self._proc.pid, os.getpid())
             elif IS_WINDOWS:
                 import ctypes
                 ctypes.windll.kernel32.SetThreadExecutionState(self._AWAKE_FLAGS)
@@ -185,13 +190,25 @@ def send_notification(
     """
     try:
         if IS_MACOS:
-            sub_clause = f'subtitle "{subtitle}"' if subtitle else ""
-            script = (
-                f'display notification "{message}" '
-                f'with title "{title}" {sub_clause} sound name "Glass"'
-            )
+            # Pass user-controlled strings strictly as argv arguments, never interpolated into source
+            if subtitle:
+                script = (
+                    "on run argv\n"
+                    'display notification (item 1 of argv) with title (item 2 of argv) '
+                    'subtitle (item 3 of argv) sound name "Glass"\n'
+                    "end run"
+                )
+                cmd = ["osascript", "-e", script, str(message), str(title), str(subtitle)]
+            else:
+                script = (
+                    "on run argv\n"
+                    'display notification (item 1 of argv) with title (item 2 of argv) '
+                    'sound name "Glass"\n'
+                    "end run"
+                )
+                cmd = ["osascript", "-e", script, str(message), str(title)]
             subprocess.Popen(
-                ["osascript", "-e", script],
+                cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -364,7 +381,15 @@ def register_magnet_handler() -> tuple[bool, str]:
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\magnet\shell\open\command") as key:
                 winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd)
 
-            return True, "HyDownload Manager is now the default handler for magnet: links on Windows."
+            # Also register .torrent file association on Windows
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\.torrent") as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "HyDownloadManager.Torrent")
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\HyDownloadManager.Torrent") as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "BitTorrent File")
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\HyDownloadManager.Torrent\shell\open\command") as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd)
+
+            return True, "HyDownload Manager is now the default handler for magnet: links and .torrent files on Windows."
 
         return False, "Automatic magnet registration is only supported on macOS and Windows."
     except Exception as e:

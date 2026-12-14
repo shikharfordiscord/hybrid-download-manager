@@ -14,18 +14,20 @@ A cross-platform desktop download manager for **macOS and Windows** that combine
 
 | Platform | Download | Requirements |
 |---|---|---|
-| **macOS** (Apple Silicon & Intel) | [Latest macOS Release →](https://github.com/shikharfordiscord/hybrid-download-manager/releases/latest) | macOS 12 (Monterey)+ |
+| **macOS** (Apple Silicon / arm64) | [Latest macOS Release →](https://github.com/shikharfordiscord/hybrid-download-manager/releases/latest) | macOS 13+ (Apple Silicon) |
 | **Windows** (10 / 11, 64-bit) | [Latest Windows Release →](https://github.com/shikharfordiscord/hybrid-download-manager/releases/latest) | Windows 10 (64-bit)+ |
+
+*(Verify downloads against `SHA256SUMS.txt` attached to each release. Note: macOS builds are ad-hoc signed rather than Apple-notarized, and may bundle Homebrew-linked `aria2c`/`7zz`.)*
 
 ### macOS Quick Start
 
 **Option 1 — One-Line Terminal Install (Recommended, no Gatekeeper popup):**
 ```bash
-curl -L https://github.com/shikharfordiscord/hybrid-download-manager/releases/latest/download/HyDownload-Manager-macOS.zip -o /tmp/HyDownload.zip && ditto -xk /tmp/HyDownload.zip /Applications/ && xattr -cr "/Applications/hydownload managers.app" && rm /tmp/HyDownload.zip
+curl -L https://github.com/shikharfordiscord/hybrid-download-manager/releases/latest/download/HyDownload-Manager-macOS-arm64.zip -o /tmp/HyDownload.zip && ditto -xk /tmp/HyDownload.zip /Applications/ && xattr -cr "/Applications/hydownload managers.app" && rm /tmp/HyDownload.zip
 ```
 
 **Option 2 — Manual ZIP Download:**
-1. Download `HyDownload-Manager-macOS.zip` from the latest release.
+1. Download `HyDownload-Manager-macOS-arm64.zip` from the latest release and verify against `SHA256SUMS.txt`.
 2. Extract the ZIP and drag `hydownload managers.app` into `/Applications`.
 3. **First launch only** *(because the app is open-source and not Apple-notarized)*:
    - On **macOS Sequoia / Sonoma**: Double-click the app, click **Done**, then open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
@@ -33,7 +35,7 @@ curl -L https://github.com/shikharfordiscord/hybrid-download-manager/releases/la
    - Or run `xattr -cr "/Applications/hydownload managers.app"` in Terminal.
 
 ### Windows Quick Start
-1. Download `HyDownload-Manager-Windows.zip` from the latest release.
+1. Download `HyDownload-Manager-Windows-x64.zip` from the latest release and verify against `SHA256SUMS.txt`.
 2. Extract the ZIP anywhere (e.g., `C:\Users\<You>\Apps\hydownload managers\`).
 3. Run `hydownload managers.exe`. *(If Windows SmartScreen appears on first launch, click **More info → Run anyway**.)*
 
@@ -190,14 +192,23 @@ Output: `dist/hydownload managers/` (run `hydownload managers.exe` inside)
 
 ### Automated Releases
 
-Pushing a version tag triggers GitHub Actions to build both platforms automatically:
+Pushing a version tag (matching `APP_VERSION` in `app_state.py`, e.g. `v3.2.0`) triggers GitHub Actions to run tests and build both platforms automatically:
 
 ```bash
-git tag v3.0.0
-git push origin v3.0.0
+git tag v3.2.0
+git push origin v3.2.0
 ```
 
-The CI workflow (`.github/workflows/release.yml`) builds on `macos-latest` and `windows-latest` in parallel, then publishes a GitHub Release with both ZIPs attached.
+The CI workflow (`.github/workflows/release.yml`) runs `pytest`, builds on `macos-latest` (arm64) and `windows-latest` (x64) in parallel, and publishes a GitHub Release with both ZIPs and `SHA256SUMS.txt`.
+
+### Packaging Dependencies
+
+To build standalone bundles or run the test suite from source:
+
+```bash
+pip install -r requirements-dev.txt
+pytest -v
+```
 
 ---
 
@@ -213,15 +224,21 @@ The CI workflow (`.github/workflows/release.yml`) builds on `macos-latest` and `
 ## Repository Structure
 
 ```
-├── main_ui.py               # Main PyQt6 interface and event loop
-├── engine_manager.py        # aria2c process lifecycle and configuration
-├── download_controller.py   # High-level download queue and telemetry
-├── repack_manager.py        # Split archive batch clustering and extraction
-├── browser_interceptor.py   # Local HTTP listener on port 6801
+├── main_ui.py               # Main PyQt6 workstation window & event loop
+├── app_state.py             # Persisted settings, pairing token, session state, URL helpers
+├── queue_manager.py         # Mixed-paste partitioning, category filtering & tree sync
+├── ui_components.py         # Custom QPainter widgets, delegates, bitfield map & dialogs
+├── styles.qss               # Cross-platform workstation QSS stylesheet
+├── engine_manager.py        # aria2c process lifecycle, RPC secret & session persistence
+├── download_controller.py   # High-level download queue, bitfield & telemetry
+├── repack_manager.py        # Split archive batch clustering, checksums & extraction
+├── browser_interceptor.py   # Authenticated local HTTP listener on port 6801
 ├── platform_service.py      # Cross-platform OS integration (sleep, notifications, file reveal)
 ├── bundle_app.sh            # Build script for macOS .app bundle
 ├── build_windows.ps1        # Build script for Windows standalone distribution
-├── requirements.txt         # Python package dependencies
+├── requirements.txt         # Pinned runtime dependencies
+├── requirements-dev.txt     # Pinned packaging & test dependencies
+├── tests/                   # Automated unit tests (pytest / unittest)
 ├── .gitignore               # Git ignore rules
 ├── .github/
 │   └── workflows/

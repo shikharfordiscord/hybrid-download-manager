@@ -292,34 +292,103 @@ class RepackManager:
         logger.info("Created RepackGroup '%s' with %d parts in %s", title, len(parts), dest)
         return group
 
+    def get_groups_snapshot(self) -> list[RepackGroup]:
+        """Thread-safe snapshot of all repack groups for UI rendering."""
+        with self._lock:
+            return list(self.groups.values())
+
+    def to_serializable(self) -> list[dict]:
+        """Serialize repack groups for session persistence across restarts."""
+        with self._lock:
+            out = []
+            for grp in self.groups.values():
+                out.append({
+                    "group_id": grp.group_id,
+                    "title": grp.title,
+                    "download_dir": str(grp.download_dir),
+                    "extract_dir": str(grp.extract_dir) if grp.extract_dir else None,
+                    "status": grp.status.name,
+                    "status_message": grp.status_message,
+                    "auto_extract": grp.auto_extract,
+                    "auto_verify": grp.auto_verify,
+                    "sequential": grp.sequential,
+                    "parts": [
+                        {
+                            "url": p.url,
+                            "filename": p.filename,
+                            "part_num": p.part_num,
+                            "gid": p.gid,
+                            "completed": p.completed,
+                            "file_path": str(p.file_path) if p.file_path else None,
+                        }
+                        for p in grp.parts
+                    ],
+                })
+            return out
+
+    def load_serialized(self, items: list[dict]) -> None:
+        """Restore repack groups from a saved session."""
+        with self._lock:
+            for item in items:
+                try:
+                    parts = [
+                        RepackPart(
+                            url=p["url"],
+                            filename=p["filename"],
+                            part_num=int(p["part_num"]),
+                            gid=p.get("gid"),
+                            completed=bool(p.get("completed", False)),
+                            file_path=Path(p["file_path"]) if p.get("file_path") else None,
+                        )
+                        for p in item.get("parts", [])
+                    ]
+                    status_name = item.get("status", "QUEUED")
+                    status = RepackStatus[status_name] if status_name in RepackStatus.__members__ else RepackStatus.QUEUED
+                    # If app closed mid-verify/extract, allow re-checking on next poll
+                    if status in (RepackStatus.VERIFYING, RepackStatus.EXTRACTING):
+                        status = RepackStatus.DOWNLOADING
+                    grp = RepackGroup(
+                        group_id=item["group_id"],
+                        title=item["title"],
+                        parts=parts,
+                        download_dir=Path(item["download_dir"]),
+                        extract_dir=Path(item["extract_dir"]) if item.get("extract_dir") else None,
+                        status=status,
+                        status_message=item.get("status_message", "Queued"),
+                        auto_extract=bool(item.get("auto_extract", True)),
+                        auto_verify=bool(item.get("auto_verify", True)),
+                        sequential=bool(item.get("sequential", True)),
+                    )
+                    self.groups[grp.group_id] = grp
+                except Exception as e:
+                    logger.warning("Could not restore repack group: %s", e)
+
     # ── Queue Execution ────────────────────────────────────────────────
 
     def start_group(self, group_id: str) -> None:
         """Begin downloading the repack group."""
-        group = self.groups.get(group_id)
-        if not group or not group.parts:
-            return
+        with self._lock:
+            group = self.groups.get(group_id)
+            if not group or not group.parts:
+                return
 
-        group.status = RepackStatus.DOWNLOADING
-        group.status_message = "Starting downloads..."
+            group.status = RepackStatus.DOWNLOADING
+            group.status_message = "Starting downloads..."
 
-        if group.sequential:
-            # Queue only the first part initially
-            self._queue_next_part(group)
-        else:
-            # Queue all parts in aria2
-            for part in group.parts:
-                self._dispatch_part(group, part)
+            if group.sequential:
+                self._queue_next_part(group)
+            else:
+                for part in group.parts:
+                    self._dispatch_part(group, part)
 
     def _queue_next_part(self, group: RepackGroup) -> None:
-        """Queue the next uncompleted part in sequential mode."""
+        """Queue the next uncompleted part in sequential mode (caller holds _lock)."""
         for part in group.parts:
             if not part.completed and part.gid is None:
                 self._dispatch_part(group, part)
                 group.status_message = f"Downloading Part {part.part_num} of {group.total_parts}"
                 return
 
-        # If all parts are done, start post-processing!
         self._on_all_parts_downloaded(group)
 
     def _dispatch_part(self, group: RepackGroup, part: RepackPart) -> None:
@@ -343,7 +412,6 @@ class RepackManager:
                     continue
 
                 all_done = True
-                active_count = 0
 
                 for part in group.parts:
                     if part.completed:
@@ -354,18 +422,20 @@ class RepackManager:
                             stats = self.ctrl.get_stats(part.gid)
                             if stats.is_complete:
                                 part.completed = True
-                                part.file_path = group.download_dir / part.filename
-                                logger.info("Part %d completed: %s", part.part_num, part.filename)
+                                # Use the actual path aria2 saved to (handles Content-Disposition / redirects)
+                                part.file_path = (
+                                    Path(stats.files[0]) if stats.files else (group.download_dir / part.filename)
+                                )
+                                logger.info("Part %d completed: %s", part.part_num, part.file_path.name)
                                 if group.sequential:
-                                    # Trigger next part in line
                                     self._queue_next_part(group)
+                                    all_done = False  # _queue_next_part already handles completion if no parts remain
                                     break
                             elif stats.is_error:
                                 group.status = RepackStatus.ERROR
                                 group.status_message = f"Part {part.part_num} failed: {stats.error_message}"
                                 return
                             else:
-                                active_count += 1
                                 all_done = False
                         except Exception:
                             all_done = False
@@ -378,45 +448,64 @@ class RepackManager:
     # ── Post-Download Pipeline (Checksums & Extraction) ────────────────
 
     def _on_all_parts_downloaded(self, group: RepackGroup) -> None:
-        """Fired when 100% of parts in a group are downloaded."""
-        group.status_message = "All parts downloaded. Initializing post-processing..."
+        """Fired when 100% of parts in a group are downloaded (caller holds _lock)."""
+        # Guard against duplicate post-processing when polling ticks while worker starts
+        if group.status != RepackStatus.DOWNLOADING:
+            return
+        group.status = RepackStatus.VERIFYING if group.auto_verify else RepackStatus.EXTRACTING
+        group.status_message = "Preparing post-processing..."
         logger.info("Group '%s' finished all %d downloads", group.title, group.total_parts)
 
-        # Run verification and extraction in background thread
         thread = threading.Thread(target=self._post_process_worker, args=(group,), daemon=True)
         thread.start()
 
     def _post_process_worker(self, group: RepackGroup) -> None:
         """Background thread for checksum verification and auto-extraction."""
         try:
-            # 1. Checksum verification if requested and checksum file exists
+            verified = False
             if group.auto_verify:
-                group.status = RepackStatus.VERIFYING
-                group.status_message = "Verifying checksums..."
-                self._verify_group_checksums(group)
+                with self._lock:
+                    group.status = RepackStatus.VERIFYING
+                    group.status_message = "Verifying checksums..."
+                verified = self._verify_group_checksums(group)
 
-            # 2. Auto-extraction if requested
+            extracted = False
             if group.auto_extract:
-                group.status = RepackStatus.EXTRACTING
-                group.status_message = "Extracting multi-part archive..."
+                with self._lock:
+                    group.status = RepackStatus.EXTRACTING
+                    group.status_message = "Extracting multi-part archive..."
                 self.extract_group(group)
+                extracted = True
 
-            group.status = RepackStatus.COMPLETED
-            group.status_message = "Completed and Extracted!"
-            logger.info("Group '%s' successfully processed!", group.title)
+            with self._lock:
+                group.status = RepackStatus.COMPLETED
+                if extracted:
+                    group.status_message = (
+                        "Extracted (checksum verified)" if verified else "Extracted (not verified)"
+                    )
+                else:
+                    group.status_message = (
+                        "Completed (checksum verified)" if verified else "Completed (not verified)"
+                    )
+            logger.info("Group '%s' finished: %s", group.title, group.status_message)
 
         except Exception as e:
             logger.error("Post-processing failed for '%s': %s", group.title, e, exc_info=True)
-            group.status = RepackStatus.ERROR
-            group.status_message = f"Post-processing failed: {e}"
+            with self._lock:
+                group.status = RepackStatus.ERROR
+                group.status_message = f"Post-processing failed: {e}"
 
     def _verify_group_checksums(self, group: RepackGroup) -> bool:
-        """Looks for .sha256 or .md5 files in download_dir and verifies parts."""
+        """
+        Looks for .sha256 or .md5 files in download_dir and verifies parts.
+        Returns True if at least one checksum file was found and verified, False otherwise.
+        """
         checksum_files = list(group.download_dir.glob("*.sha256")) + list(group.download_dir.glob("*.md5"))
         if not checksum_files:
             logger.info("No checksum file found in %s; skipping verification.", group.download_dir)
-            return True
+            return False
 
+        verified_any = False
         for cfile in checksum_files:
             is_sha = cfile.suffix.lower() == ".sha256"
             hasher_factory = hashlib.sha256 if is_sha else hashlib.md5
@@ -434,16 +523,18 @@ class RepackManager:
                         target_file = group.download_dir / target_fname
 
                         if target_file.is_file():
-                            group.status_message = f"Verifying {target_fname}..."
+                            with self._lock:
+                                group.status_message = f"Verifying {target_fname}..."
                             computed = self._compute_hash(target_file, hasher_factory)
                             if computed.lower() != expected_hash:
                                 raise ValueError(
                                     f"Checksum mismatch for {target_fname}!\n"
                                     f"Expected: {expected_hash}\nGot: {computed}"
                                 )
+                            verified_any = True
                             logger.info("✓ %s verified successfully", target_fname)
 
-        return True
+        return verified_any
 
     @staticmethod
     def _compute_hash(path: Path, hasher_factory: Callable) -> str:
@@ -501,20 +592,29 @@ class RepackManager:
 
     @staticmethod
     def _find_first_part(group: RepackGroup) -> Optional[Path]:
-        """Identifies the root volume of the multi-part archive."""
-        files = [group.download_dir / p.filename for p in group.parts if (group.download_dir / p.filename).is_file()]
+        """Identifies the root volume of the multi-part archive (prefers .rar over .r00)."""
+        files = [
+            p.file_path if (p.file_path and p.file_path.is_file()) else (group.download_dir / p.filename)
+            for p in group.parts
+        ]
+        files = [f for f in files if f.is_file()]
         if not files:
             files = list(group.download_dir.glob("*"))
 
-        # Look for explicit .part01.rar / .part1.rar / .001 / .rar
+        # 1. Explicit .part01.rar / .part1.rar / .001
         for f in files:
             name = f.name.lower()
-            if re.search(r"\.part0*1\.(rar|7z|zip)$", name) or name.endswith(".001") or name.endswith(".r00"):
+            if re.search(r"\.part0*1\.(rar|7z|zip)$", name) or name.endswith(".001"):
                 return f
 
-        # Fallback: look for simple .rar or .7z or .zip
+        # 2. Old-style split RAR: .rar MUST come before .r00
         for f in files:
             if f.suffix.lower() in (".rar", ".7z", ".zip"):
+                return f
+
+        # 3. Fallback to .r00 if no .rar was present
+        for f in files:
+            if f.name.lower().endswith(".r00"):
                 return f
 
         return files[0] if files else None

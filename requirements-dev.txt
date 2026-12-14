@@ -1,0 +1,4 @@
+# Development, testing & packaging dependencies (not required to run from source)
+-r requirements.txt
+pyinstaller==6.12.0
+pytest==8.3.5

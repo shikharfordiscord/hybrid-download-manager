@@ -571,9 +571,8 @@ class SparklineWidget(QWidget):
 class ChunkMapWidget(QWidget):
     """
     16-segment horizontal block visualizer:
-      - #1B998B Verdigris: completed chunks
-      - #2660A4 Baltic Blue: active downloading chunks
-      - #242728: uncompleted blocks
+      - Uses aria2's real piece bitfield hex string when available.
+      - Falls back to a segmented progress indicator when bitfield is absent.
     """
 
     SEGMENTS = 16
@@ -583,13 +582,59 @@ class ChunkMapWidget(QWidget):
         self._progress: float = 0.0
         self._active_conns: int = 0
         self._is_complete: bool = False
+        self._bitfield: str = ""
+        self._segment_states: list[int] = [0] * self.SEGMENTS  # 0=empty, 1=partial/active, 2=complete
         self.setMinimumHeight(42)
 
-    def update_state(self, progress: float, active_conns: int, is_complete: bool):
+    @property
+    def has_real_bitfield(self) -> bool:
+        return bool(self._bitfield)
+
+    def update_state(self, progress: float, active_conns: int, is_complete: bool, bitfield: str = ""):
         self._progress = max(0.0, min(100.0, progress))
         self._active_conns = max(0, active_conns)
         self._is_complete = is_complete
+        self._bitfield = (bitfield or "").strip()
+        self._segment_states = self._compute_segments()
         self.update()
+
+    def _compute_segments(self) -> list[int]:
+        if self._is_complete:
+            return [2] * self.SEGMENTS
+
+        if self._bitfield:
+            try:
+                bits = "".join(f"{int(ch, 16):04b}" for ch in self._bitfield)
+                if bits:
+                    states: list[int] = []
+                    n = len(bits)
+                    for i in range(self.SEGMENTS):
+                        start = (i * n) // self.SEGMENTS
+                        end = max(start + 1, ((i + 1) * n) // self.SEGMENTS)
+                        slice_bits = bits[start:end]
+                        ones = slice_bits.count("1")
+                        if ones == len(slice_bits):
+                            states.append(2)
+                        elif ones > 0:
+                            states.append(1)
+                        else:
+                            states.append(0)
+                    return states
+            except ValueError:
+                pass
+
+        # Fallback segmented progress bar when aria2 bitfield is not yet available
+        completed_blocks = int((self._progress / 100.0) * self.SEGMENTS)
+        active_blocks = 1 if (self._active_conns > 0 and completed_blocks < self.SEGMENTS) else 0
+        out: list[int] = []
+        for i in range(self.SEGMENTS):
+            if i < completed_blocks:
+                out.append(2)
+            elif i < completed_blocks + active_blocks:
+                out.append(1)
+            else:
+                out.append(0)
+        return out
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -602,21 +647,12 @@ class ChunkMapWidget(QWidget):
         block_h = min(32.0, float(r.height() - 4))
         y = r.top() + (r.height() - block_h) / 2.0
 
-        completed_blocks = int((self._progress / 100.0) * self.SEGMENTS)
-        if self._is_complete:
-            completed_blocks = self.SEGMENTS
-
-        # Show active blocks right after completed blocks when actively downloading
-        active_blocks = 0
-        if not self._is_complete and self._active_conns > 0 and completed_blocks < self.SEGMENTS:
-            active_blocks = min(max(1, min(self._active_conns, 4)), self.SEGMENTS - completed_blocks)
-
         p.setPen(Qt.PenStyle.NoPen)
-        for i in range(self.SEGMENTS):
+        for i, state in enumerate(self._segment_states):
             x = r.left() + i * (block_w + gap)
-            if i < completed_blocks:
+            if state == 2:
                 color = COLOR_VERDIGRIS
-            elif i < completed_blocks + active_blocks:
+            elif state == 1:
                 color = COLOR_BLUE
             else:
                 color = COLOR_BORDER
@@ -810,6 +846,7 @@ class SettingsDialog(QDialog):
         download_dir: Path | str = "",
         clipboard_enabled: bool = True,
         sleep_enabled: bool = True,
+        pairing_token: str = "",
     ):
         super().__init__(parent)
         self.setWindowTitle("Settings & Browser Integration")
@@ -839,7 +876,7 @@ class SettingsDialog(QDialog):
         form.addRow("Sleep Guard:", self.chk_sleep)
 
         row_mag = QHBoxLayout()
-        btn_magnet = QPushButton("Set as Default for Magnet Links")
+        btn_magnet = QPushButton("Set as Default for Magnet & .torrent")
         btn_magnet.clicked.connect(self._on_register_magnet)
         row_mag.addWidget(btn_magnet)
         self.lbl_magnet_status = QLabel("")
@@ -865,6 +902,17 @@ class SettingsDialog(QDialog):
         btn_copy = QPushButton("Copy Extension Folder Path")
         btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(str(ext_folder)))
         vbox_ext.addWidget(btn_copy)
+
+        row_tok = QHBoxLayout()
+        tok_field = QLineEdit(pairing_token)
+        tok_field.setReadOnly(True)
+        tok_field.setEchoMode(QLineEdit.EchoMode.Password)
+        row_tok.addWidget(tok_field, stretch=1)
+        btn_copy_tok = QPushButton("Copy Pairing Token")
+        btn_copy_tok.clicked.connect(lambda: QApplication.clipboard().setText(pairing_token))
+        row_tok.addWidget(btn_copy_tok)
+        vbox_ext.addLayout(row_tok)
+
         layout.addWidget(grp_ext)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)

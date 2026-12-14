@@ -19,6 +19,7 @@ import atexit
 import logging
 import os
 import platform
+import secrets
 import shutil
 import signal
 import socket
@@ -60,7 +61,6 @@ class Aria2Engine:
     # ── Defaults ────────────────────────────────────────────────────────
     _DEFAULT_CONNECTIONS = 16        # -x (max-connection-per-server)
     _DEFAULT_SPLITS      = 16       # -s (split / concurrent chunks)
-    _DEFAULT_RPC_SECRET  = ""       # empty ⇒ no auth (localhost only)
     _STARTUP_TIMEOUT_SEC = 8.0
     _STARTUP_POLL_SEC    = 0.25
 
@@ -121,15 +121,22 @@ class Aria2Engine:
         download_dir: str | Path = "~/Downloads",
         connections: int = _DEFAULT_CONNECTIONS,
         splits: int = _DEFAULT_SPLITS,
-        rpc_secret: str = _DEFAULT_RPC_SECRET,
+        rpc_secret: Optional[str] = None,
         aria2c_path: Optional[str] = None,
         extra_args: Optional[list[str]] = None,
+        session_file: Optional[str | Path] = None,
     ) -> None:
         self.download_dir = Path(download_dir).expanduser().resolve()
         self.connections = connections
         self.splits = splits
-        self.rpc_secret = rpc_secret
+        # Always authenticate aria2 RPC with a fresh per-launch secret unless explicitly provided
+        self.rpc_secret = rpc_secret if rpc_secret is not None else secrets.token_urlsafe(32)
         self.extra_args = extra_args or []
+        self.session_file = (
+            Path(session_file).expanduser().resolve()
+            if session_file is not None
+            else (Path.home() / ".aria2" / "hydownload.session")
+        )
 
         # Locate the aria2c binary
         self._aria2c_bin = self._find_aria2c(aria2c_path)
@@ -341,7 +348,12 @@ class Aria2Engine:
             "--console-log-level=warn",
             "--summary-interval=0",
             "--daemon=false",                  # stay in foreground for Popen
+            f"--save-session={self.session_file}",
+            "--save-session-interval=10",
         ]
+
+        if self.session_file.is_file():
+            cmd.append(f"--input-file={self.session_file}")
 
         if self.rpc_secret:
             cmd.append(f"--rpc-secret={self.rpc_secret}")

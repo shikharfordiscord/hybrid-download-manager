@@ -1,6 +1,5 @@
 name: Build & Release
 
-# Triggered by version tags (v*) or manually from the Actions tab
 on:
   push:
     tags:
@@ -8,14 +7,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # Required to create GitHub Releases and upload assets
+  contents: write
 
-# ════════════════════════════════════════════════════════════════════════
-#  Job 1: Build macOS binary (.app → zip)
-# ════════════════════════════════════════════════════════════════════════
 jobs:
   build-macos:
-    name: Build macOS App
+    name: Build macOS App (Apple Silicon)
     runs-on: macos-latest
 
     steps:
@@ -27,8 +23,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run unit tests
+        run: pytest -v
 
       - name: Install aria2 and sevenzip via Homebrew
         run: brew install aria2 sevenzip
@@ -41,20 +40,17 @@ jobs:
           cd dist
           ditto -c -k --sequesterRsrc --keepParent \
             "hydownload managers.app" \
-            "HyDownload-Manager-macOS.zip"
+            "HyDownload-Manager-macOS-arm64.zip"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: macos-build
-          path: dist/HyDownload-Manager-macOS.zip
+          path: dist/HyDownload-Manager-macOS-arm64.zip
           retention-days: 1
 
-# ════════════════════════════════════════════════════════════════════════
-#  Job 2: Build Windows binary (folder → zip)
-# ════════════════════════════════════════════════════════════════════════
   build-windows:
-    name: Build Windows App
+    name: Build Windows App (x64)
     runs-on: windows-latest
 
     steps:
@@ -66,8 +62,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run unit tests
+        run: pytest -v
 
       - name: Install aria2 and 7zip via Chocolatey
         run: choco install aria2 7zip -y
@@ -79,18 +78,15 @@ jobs:
         run: |
           Compress-Archive `
             -Path "dist\hydownload managers\*" `
-            -DestinationPath "dist\HyDownload-Manager-Windows.zip"
+            -DestinationPath "dist\HyDownload-Manager-Windows-x64.zip"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-build
-          path: dist/HyDownload-Manager-Windows.zip
+          path: dist/HyDownload-Manager-Windows-x64.zip
           retention-days: 1
 
-# ════════════════════════════════════════════════════════════════════════
-#  Job 3: Publish GitHub Release with both platform ZIPs
-# ════════════════════════════════════════════════════════════════════════
   publish-release:
     name: Publish GitHub Release
     needs: [build-macos, build-windows]
@@ -109,12 +105,19 @@ jobs:
           name: windows-build
           path: artifacts/
 
-      - name: Create GitHub Release and upload both ZIPs
+      - name: Generate SHA-256 Checksums
+        run: |
+          cd artifacts
+          sha256sum HyDownload-Manager-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release and upload assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/HyDownload-Manager-macOS.zip
-            artifacts/HyDownload-Manager-Windows.zip
+            artifacts/HyDownload-Manager-macOS-arm64.zip
+            artifacts/HyDownload-Manager-Windows-x64.zip
+            artifacts/SHA256SUMS.txt
           generate_release_notes: true
           fail_on_unmatched_files: true
         env:

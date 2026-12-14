@@ -7,59 +7,70 @@ const DEFAULT_EXTENSIONS = [
   "part", "001", "002", "003", "r00", "r01"
 ];
 
-// Initialize settings
 chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.get(["enabled", "extensions", "minSizeMB"], (res) => {
-    if (res.enabled === undefined) {
-      chrome.storage.local.set({
-        enabled: true,
-        extensions: DEFAULT_EXTENSIONS,
-        minSizeMB: 10 // Files smaller than 10MB can download normally unless matched
-      });
+    const defaults = {};
+    if (res.enabled === undefined) defaults.enabled = true;
+    if (res.extensions === undefined) defaults.extensions = DEFAULT_EXTENSIONS;
+    if (res.minSizeMB === undefined) defaults.minSizeMB = 10;
+    if (Object.keys(defaults).length > 0) {
+      chrome.storage.local.set(defaults);
     }
   });
 });
 
-// Intercept downloads via onDeterminingFilename
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-  chrome.storage.local.get(["enabled", "extensions", "minSizeMB"], async (res) => {
-    const isEnabled = res.enabled !== false;
-    if (!isEnabled) {
-      return suggest(); // proceed with standard browser download
-    }
-
-    const filename = item.filename || "";
-    const ext = filename.split(".").pop().toLowerCase();
-    const extensions = res.extensions || DEFAULT_EXTENSIONS;
-    const isMatchedExt = extensions.includes(ext);
-
-    // Also check mime types / multi-part names
-    const isMultipart = /\.part\d+\.rar$/i.test(filename) || /\.\d{3}$/.test(filename);
-
-    if (!isMatchedExt && !isMultipart) {
-      return suggest();
-    }
-
-    console.log(`[hydownload managers] Intercepting download: ${filename} (${item.url})`);
-
-    // Fetch relevant cookies for the download domain to pass through authentication
-    let cookieHeader = "";
+  chrome.storage.local.get(["enabled", "extensions", "minSizeMB", "pairingToken"], async (res) => {
     try {
-      const cookies = await chrome.cookies.getAll({ url: item.url });
-      cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join("; ");
-    } catch (e) {
-      console.warn("Could not retrieve cookies for URL:", e);
-    }
+      const isEnabled = res.enabled !== false;
+      const pairingToken = (res.pairingToken || "").trim();
+      if (!isEnabled || !pairingToken) {
+        suggest();
+        return;
+      }
 
-    // Forward download to local listener
-    try {
+      const filename = item.filename || "";
+      const ext = filename.includes(".") ? filename.split(".").pop().toLowerCase() : "";
+      const extensions = res.extensions || DEFAULT_EXTENSIONS;
+      const isMatchedExt = extensions.includes(ext);
+      const isMultipart = /\.part\d+\.rar$/i.test(filename) || /\.\d{3}$/.test(filename);
+
+      if (!isMatchedExt && !isMultipart) {
+        suggest();
+        return;
+      }
+
+      // Enforce minSizeMB when fileSize is known (multipart archives always bypass minSizeMB)
+      const minSizeMB = typeof res.minSizeMB === "number" ? res.minSizeMB : 10;
+      const minSizeBytes = minSizeMB * 1024 * 1024;
+      if (!isMultipart && item.fileSize > 0 && item.fileSize < minSizeBytes) {
+        suggest();
+        return;
+      }
+
+      // Use finalUrl (post-redirect) so cookies are only fetched for the final destination
+      const targetUrl = item.finalUrl || item.url;
+      if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+        suggest();
+        return;
+      }
+
+      let cookieHeader = "";
+      try {
+        const cookies = await chrome.cookies.getAll({ url: targetUrl });
+        cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join("; ");
+      } catch (e) {
+        console.warn("Could not retrieve cookies for finalUrl:", e);
+      }
+
       const response = await fetch(DEFAULT_SERVER_URL, {
         method: "POST",
         headers: {
-          "Content-Type": "application/json"
+          "Content-Type": "application/json",
+          "X-HyDownload-Token": pairingToken
         },
         body: JSON.stringify({
-          url: item.finalUrl || item.url,
+          url: targetUrl,
           filename: filename,
           referrer: item.referrer || "",
           fileSize: item.fileSize || 0,
@@ -68,20 +79,18 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
       });
 
       if (response.ok) {
-        // Cancel the browser download so it is handled exclusively by hydownload managers
         chrome.downloads.cancel(item.id, () => {
-          console.log(`[hydownload managers] Successfully forwarded to desktop app and cancelled browser download.`);
+          suggest();
         });
-        return;
       } else {
-        console.warn(`[hydownload managers] Desktop app returned error ${response.status}. Allowing browser to download.`);
-        return suggest();
+        console.warn(`[hydownload managers] Desktop app returned ${response.status}; falling back to browser.`);
+        suggest();
       }
     } catch (err) {
-      console.warn(`[hydownload managers] Desktop app not reachable at ${DEFAULT_SERVER_URL}. Falling back to browser download.`, err);
-      return suggest();
+      console.warn(`[hydownload managers] Desktop app unreachable; falling back to browser.`, err);
+      suggest();
     }
   });
 
-  return true; // async suggestion
+  return true;
 });

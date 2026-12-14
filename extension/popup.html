@@ -8,13 +8,13 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       margin: 0;
       padding: 16px;
-      width: 280px;
-      background: #f9f9fb;
-      color: #1e1e1e;
+      width: 290px;
+      background: #08090A;
+      color: #EDF7F6;
     }
     h3 {
       margin: 0 0 12px 0;
-      font-size: 15px;
+      font-size: 14px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -26,79 +26,88 @@
       font-weight: 600;
     }
     .badge.online {
-      background: #e6f4ea;
-      color: #137333;
+      background: #1B998B;
+      color: #EDF7F6;
     }
     .badge.offline {
-      background: #fce8e6;
-      color: #c5221f;
+      background: #242728;
+      color: #9CA3AF;
+    }
+    .card {
+      margin: 10px 0;
+      padding: 10px 12px;
+      background: #121415;
+      border: 1px solid #242728;
+      border-radius: 8px;
     }
     .toggle-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin: 14px 0;
-      padding: 10px 12px;
-      background: #fff;
-      border-radius: 8px;
-      box-shadow: 0 1px 3px rgba(0,0,0,0.06);
     }
     .toggle-label {
       font-weight: 500;
       font-size: 13px;
     }
-    .ext-list {
-      background: #fff;
-      border-radius: 8px;
-      padding: 10px 12px;
+    .token-label {
+      display: block;
       font-size: 11px;
-      color: #555;
+      color: #9CA3AF;
+      margin-bottom: 6px;
+    }
+    .token-row {
+      display: flex;
+      gap: 6px;
+    }
+    input[type="password"], input[type="text"] {
+      flex: 1;
+      background: #08090A;
+      color: #EDF7F6;
+      border: 1px solid #242728;
+      border-radius: 5px;
+      padding: 5px 8px;
+      font-size: 11px;
+    }
+    button {
+      background: #2660A4;
+      color: #EDF7F6;
+      border: none;
+      border-radius: 5px;
+      padding: 5px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .ext-list {
+      font-size: 11px;
+      color: #9CA3AF;
       line-height: 1.5;
-      box-shadow: 0 1px 3px rgba(0,0,0,0.06);
     }
     .footer {
-      margin-top: 12px;
+      margin-top: 10px;
       text-align: center;
       font-size: 11px;
-      color: #888;
+      color: #9CA3AF;
     }
-    /* Switch */
     .switch {
       position: relative;
       display: inline-block;
       width: 36px;
       height: 20px;
     }
-    .switch input {
-      opacity: 0;
-      width: 0;
-      height: 0;
-    }
+    .switch input { opacity: 0; width: 0; height: 0; }
     .slider {
-      position: absolute;
-      cursor: pointer;
+      position: absolute; cursor: pointer;
       top: 0; left: 0; right: 0; bottom: 0;
-      background-color: #ccc;
-      transition: .2s;
-      border-radius: 20px;
+      background-color: #242728; transition: .2s; border-radius: 20px;
     }
     .slider:before {
-      position: absolute;
-      content: "";
-      height: 14px;
-      width: 14px;
-      left: 3px;
-      bottom: 3px;
-      background-color: white;
-      transition: .2s;
-      border-radius: 50%;
+      position: absolute; content: "";
+      height: 14px; width: 14px; left: 3px; bottom: 3px;
+      background-color: #EDF7F6; transition: .2s; border-radius: 50%;
     }
-    input:checked + .slider {
-      background-color: #007aff;
-    }
-    input:checked + .slider:before {
-      transform: translateX(16px);
-    }
+    input:checked + .slider { background-color: #2660A4; }
+    input:checked + .slider:before { transform: translateX(16px); }
   </style>
 </head>
 <body>
@@ -107,7 +116,7 @@
     <span id="status-badge" class="badge offline">Checking...</span>
   </h3>
 
-  <div class="toggle-row">
+  <div class="card toggle-row">
     <span class="toggle-label">Browser Interception</span>
     <label class="switch">
       <input type="checkbox" id="toggle-enabled" checked>
@@ -115,8 +124,16 @@
     </label>
   </div>
 
-  <div class="ext-list">
-    <strong>Intercepted extensions:</strong><br>
+  <div class="card">
+    <span class="token-label">Pairing Token (from App Settings):</span>
+    <div class="token-row">
+      <input type="password" id="pairing-token" placeholder="Paste pairing token...">
+      <button id="save-token">Save</button>
+    </div>
+  </div>
+
+  <div class="card ext-list">
+    <strong>Intercepted extensions (≥10 MB):</strong><br>
     .zip, .rar, .7z, .iso, .dmg, .pkg, .exe, .part*.rar, .001+
   </div>
 

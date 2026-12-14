@@ -85,21 +85,37 @@ METRICS_CACHE_FILE = Path.home() / ".aria2" / "hydownload_metrics.json"
 class DownloadMetricsTracker:
     """Tracks start time, duration, peak speed, and average speed per GID, persisting across sessions."""
 
+    _MAX_ENTRIES = 200
+    _MAX_AGE_SECONDS = 30 * 24 * 3600
+
     def __init__(self, cache_file: Path = METRICS_CACHE_FILE):
         self.cache_file = cache_file
         self._metrics: dict[str, dict] = {}
         self._load()
+
+    def _prune(self):
+        now = time.time()
+        valid = {
+            k: v for k, v in self._metrics.items()
+            if isinstance(v, dict) and (now - v.get("updated_at", now)) <= self._MAX_AGE_SECONDS
+        }
+        if len(valid) > self._MAX_ENTRIES:
+            sorted_items = sorted(valid.items(), key=lambda kv: kv[1].get("updated_at", 0.0), reverse=True)
+            valid = dict(sorted_items[:self._MAX_ENTRIES])
+        self._metrics = valid
 
     def _load(self):
         try:
             if self.cache_file.exists():
                 with open(self.cache_file, "r", encoding="utf-8") as f:
                     self._metrics = json.load(f)
+                self._prune()
         except Exception as e:
             logger.warning("Could not load download metrics cache: %s", e)
 
     def _save(self):
         try:
+            self._prune()
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
             with open(self.cache_file, "w", encoding="utf-8") as f:
                 json.dump(self._metrics, f, indent=2)
@@ -108,7 +124,7 @@ class DownloadMetricsTracker:
 
     def update(
         self,
-        gid: str,
+        metric_key: str,
         speed: int,
         done: int,
         total: int,
@@ -118,21 +134,22 @@ class DownloadMetricsTracker:
         """
         Record real-time progress sample and return (duration_seconds, avg_speed, max_speed).
         """
-        if is_meta or not gid:
+        if is_meta or not metric_key:
             return 0.0, 0, 0
 
         now = time.time()
-        record = self._metrics.get(gid)
+        record = self._metrics.get(metric_key)
 
         if not record:
             record = {
                 "start_time": now if (speed > 0 or done > 0) else 0.0,
                 "finish_time": None,
+                "updated_at": now,
                 "max_speed": speed,
                 "total_bytes": total,
                 "completed_bytes": done,
             }
-            self._metrics[gid] = record
+            self._metrics[metric_key] = record
         else:
             if record.get("start_time", 0.0) <= 0.0 and (speed > 0 or done > 0):
                 record["start_time"] = now
@@ -140,6 +157,7 @@ class DownloadMetricsTracker:
             if speed > record.get("max_speed", 0):
                 record["max_speed"] = speed
 
+            record["updated_at"] = now
             record["total_bytes"] = total
             record["completed_bytes"] = done
 
@@ -203,6 +221,7 @@ class DownloadStats:
     duration_seconds: float = 0.0  # Elapsed time actively downloading
     avg_speed: int = 0             # Average download speed in bytes/s
     max_speed: int = 0             # Maximum recorded download speed in bytes/s
+    bitfield: str = ""             # Raw aria2 hex bitfield of piece completion
 
     # ── Convenience properties ──────────────────────────────────────
 
@@ -515,9 +534,11 @@ class DownloadController:
                 followed.append(f)
 
         is_complete = (status == "complete") or (not is_meta and total > 0 and done >= total)
+        info_hash = getattr(dl, "info_hash", "") or ""
+        stable_key = info_hash or (files[0] if files else clean_name) or dl.gid
 
         duration, avg_speed, max_speed = self.metrics.update(
-            gid=dl.gid,
+            metric_key=stable_key,
             speed=speed,
             done=done,
             total=total,
@@ -545,6 +566,7 @@ class DownloadController:
             duration_seconds=duration,
             avg_speed=avg_speed,
             max_speed=max_speed,
+            bitfield=getattr(dl, "bitfield", "") or "",
         )
 
 
