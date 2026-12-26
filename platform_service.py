@@ -198,7 +198,7 @@ def send_notification(
                     'subtitle (item 3 of argv) sound name "Glass"\n'
                     "end run"
                 )
-                cmd = ["osascript", "-e", script, str(message), str(title), str(subtitle)]
+                cmd = ["osascript", "-e", script, "--", str(message), str(title), str(subtitle)]
             else:
                 script = (
                     "on run argv\n"
@@ -206,7 +206,7 @@ def send_notification(
                     'sound name "Glass"\n'
                     "end run"
                 )
-                cmd = ["osascript", "-e", script, str(message), str(title)]
+                cmd = ["osascript", "-e", script, "--", str(message), str(title)]
             subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
@@ -313,6 +313,36 @@ def get_reveal_label() -> str:
 # ════════════════════════════════════════════════════════════════════════
 
 BUNDLE_ID = "com.hydownload.managers"
+TORRENT_PROG_ID = "HyDownloadManager.Torrent"
+
+
+def _windows_handler_command() -> str:
+    """Build the quoted shell open command used for Windows URL/file handlers."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" "%1"'
+    main_py = Path(__file__).parent.resolve() / "main_ui.py"
+    return f'"{sys.executable}" "{main_py}" "%1"'
+
+
+def _index_macos_app_bundle() -> Path:
+    """Resolve and index the active .app bundle in macOS LaunchServices."""
+    cand = Path(sys.executable).resolve().parent.parent.parent
+    if cand.suffix == ".app" and cand.exists():
+        app_bundle = cand
+    else:
+        app_bundle = Path("/Applications/HyDownload.app")
+
+    lsregister = Path(
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+        "LaunchServices.framework/Support/lsregister"
+    )
+    if app_bundle.exists() and lsregister.exists():
+        subprocess.run(
+            [str(lsregister), "-f", str(app_bundle)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return app_bundle
 
 
 def register_magnet_handler() -> tuple[bool, str]:
@@ -323,22 +353,8 @@ def register_magnet_handler() -> tuple[bool, str]:
     try:
         if IS_MACOS:
             import ctypes
-            import ctypes.util
 
-            # Resolve active .app bundle unconditionally (supports ~/Applications and dist/)
-            cand = Path(sys.executable).resolve().parent.parent.parent
-            if cand.suffix == ".app" and cand.exists():
-                app_bundle = cand
-            else:
-                app_bundle = Path("/Applications/hydownload managers.app")
-
-            lsregister = Path(
-                "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
-                "LaunchServices.framework/Support/lsregister"
-            )
-            if app_bundle.exists() and lsregister.exists():
-                subprocess.run([str(lsregister), "-f", str(app_bundle)],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _index_macos_app_bundle()
 
             cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
             cs = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
@@ -362,35 +378,95 @@ def register_magnet_handler() -> tuple[bool, str]:
                     cf.CFRelease(bundle_ref)
 
             if status == 0:
-                return True, "HyDownload Manager is now the default handler for magnet: links on macOS."
-            return False, f"macOS LaunchServices returned status {status}. Make sure the app is in /Applications."
+                return True, "magnet: link handler registered on macOS."
+            return False, f"magnet: handler failed (LaunchServices status {status}; ensure app is in /Applications)."
 
         elif IS_WINDOWS:
             import winreg
 
-            if getattr(sys, "frozen", False):
-                cmd = f'"{sys.executable}" "%1"'
-            else:
-                main_py = Path(__file__).parent.resolve() / "main_ui.py"
-                cmd = f'"{sys.executable}" "{main_py}" "%1"'
-
+            cmd = _windows_handler_command()
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\magnet") as key:
                 winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:Magnet Link")
                 winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\magnet\shell\open\command") as key:
                 winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd)
 
-            # Also register .torrent file association on Windows
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\.torrent") as key:
-                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "HyDownloadManager.Torrent")
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\HyDownloadManager.Torrent") as key:
-                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "BitTorrent File")
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\HyDownloadManager.Torrent\shell\open\command") as key:
-                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd)
+            return True, "magnet: URL scheme registered on Windows."
 
-            return True, "HyDownload Manager is now the default handler for magnet: links and .torrent files on Windows."
-
-        return False, "Automatic magnet registration is only supported on macOS and Windows."
+        return False, "magnet: registration is only supported on macOS and Windows."
     except Exception as e:
         logger.error("Failed to register magnet handler: %s", e)
-        return False, f"Could not register magnet handler: {e}"
+        return False, f"magnet: handler registration failed ({e})."
+
+
+def register_torrent_file_association() -> tuple[bool, str]:
+    """
+    Register HyDownload Manager as the handler for .torrent files.
+    Returns (success, human_message).
+    """
+    try:
+        if IS_MACOS:
+            import ctypes
+
+            _index_macos_app_bundle()
+
+            ut = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+            ut.UTTypeCreatePreferredIdentifierForTag.restype = ctypes.c_void_p
+            ut.UTTypeCreatePreferredIdentifierForTag.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            ut.LSSetDefaultRoleHandlerForContentType.restype = ctypes.c_int32
+            ut.LSSetDefaultRoleHandlerForContentType.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+
+            kCFStringEncodingUTF8 = 0x08000100
+            kLSRolesViewer = 0x00000002
+            tag_class = cf.CFStringCreateWithCString(None, b"public.filename-extension", kCFStringEncodingUTF8)
+            ext_ref = cf.CFStringCreateWithCString(None, b"torrent", kCFStringEncodingUTF8)
+            bundle_ref = cf.CFStringCreateWithCString(None, BUNDLE_ID.encode("utf-8"), kCFStringEncodingUTF8)
+            uti_ref = None
+            try:
+                uti_ref = ut.UTTypeCreatePreferredIdentifierForTag(tag_class, ext_ref, None)
+                status = ut.LSSetDefaultRoleHandlerForContentType(uti_ref, kLSRolesViewer, bundle_ref)
+            finally:
+                for ref in (tag_class, ext_ref, bundle_ref, uti_ref):
+                    if ref:
+                        cf.CFRelease(ref)
+
+            if status == 0:
+                return True, ".torrent file association registered on macOS."
+            return False, f".torrent association failed (LaunchServices status {status})."
+
+        elif IS_WINDOWS:
+            import winreg
+
+            cmd = _windows_handler_command()
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\.torrent") as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, TORRENT_PROG_ID)
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\{TORRENT_PROG_ID}") as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "BitTorrent File")
+            with winreg.CreateKey(
+                winreg.HKEY_CURRENT_USER, rf"Software\Classes\{TORRENT_PROG_ID}\shell\open\command"
+            ) as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd)
+
+            return True, ".torrent file association registered on Windows."
+
+        return False, ".torrent registration is only supported on macOS and Windows."
+    except Exception as e:
+        logger.error("Failed to register .torrent association: %s", e)
+        return False, f".torrent file association failed ({e})."
+
+
+def register_default_handlers() -> tuple[bool, str]:
+    """
+    Register both magnet: URL and .torrent file associations independently
+    and return combined status so partial failures are clearly reported.
+    """
+    mag_ok, mag_msg = register_magnet_handler()
+    tor_ok, tor_msg = register_torrent_file_association()
+    combined = f"• {mag_msg}\n• {tor_msg}"
+    return (mag_ok and tor_ok), combined

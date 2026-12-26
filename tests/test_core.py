@@ -22,15 +22,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
 from app_state import is_clipboard_download_url
+from browser_bridge import BrowserDownloadBridge
 from browser_interceptor import BrowserInterceptorServer
+from clipboard_monitor import ClipboardMonitor
 from engine_manager import Aria2Engine
-from platform_service import SleepPreventer, send_notification
-from queue_manager import partition_pasted_links
+from platform_service import (
+    SleepPreventer,
+    register_default_handlers,
+    register_magnet_handler,
+    register_torrent_file_association,
+    send_notification,
+)
+from queue_manager import QueueCoordinator, partition_pasted_links
 from repack_manager import RepackManager, RepackStatus, parse_multipart_name
 
 
@@ -169,7 +173,6 @@ class TestArchiveCompletionAndVerification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             part1_path = (d / "set.part01.rar").resolve()
-            part2_path = (d / "set.part02.rar").resolve()
             dispatched = []
 
             fake_ctrl = SimpleNamespace(
@@ -272,6 +275,7 @@ class TestInterceptorServer(unittest.TestCase):
 
         self.token = "test-pairing-token-123456"
         self.srv = BrowserInterceptorServer(port=0, on_download=handler, pairing_token=self.token).start()
+        self.token = self.srv._server.session_token
         self.base = f"http://127.0.0.1:{self.srv.bound_port}"
 
     def tearDown(self):
@@ -306,7 +310,7 @@ class TestInterceptorServer(unittest.TestCase):
         self.assertNotEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
 
     def test_accepts_extension_origin_with_valid_token_and_scheme(self):
-        ext_origin = "chrome-extension://abcdefghijklmnop"
+        ext_origin = "chrome-extension://pollnpejdakndicocekdpojibomkkllg"
         code, body, hdrs = self._post(
             "/add",
             {"url": "magnet:?xt=urn:btih:12345"},
@@ -333,6 +337,56 @@ class TestInterceptorServer(unittest.TestCase):
             {"X-HyDownload-Token": self.token},
         )
         self.assertEqual(code, 422)
+
+    def test_browser_bridge_sanitizes_headers_and_emits_signals(self):
+        import threading
+        captured_calls = []
+
+        def fake_add(url, download_dir=None, options=None):
+            captured_calls.append((url, download_dir, options))
+            if "fail" in url:
+                raise RuntimeError("bad url")
+            return SimpleNamespace(gid="g99", name="test.zip")
+
+        fake_ctrl = SimpleNamespace(add=fake_add)
+        bridge = BrowserDownloadBridge(
+            controller=fake_ctrl,
+            get_download_dir=lambda: Path("/tmp"),
+            pairing_token="tok1234567890123456",
+            port=0,
+        )
+        accepted = []
+        rejected = []
+        bridge.download_accepted.connect(lambda g, u, n: accepted.append((g, u, n)))
+        bridge.download_rejected.connect(lambda u, e: rejected.append((u, e)))
+
+        ack = threading.Event()
+        res = {}
+        bridge._handle_on_main_thread(
+            {
+                "url": "https://example.com/file.zip",
+                "filename": "file.zip",
+                "cookies": "sid=abc\r\nX-Injected: evil",
+                "referrer": "https://ref.example.com/\r\nBad: 1",
+            },
+            ack,
+            res,
+        )
+        self.assertTrue(ack.is_set())
+        self.assertTrue(res["ok"])
+        self.assertEqual(accepted, [("g99", "https://example.com/file.zip", "file.zip")])
+        opts = captured_calls[0][2]
+        self.assertNotIn("\r", opts["header"])
+        self.assertNotIn("\n", opts["header"])
+        self.assertNotIn("\r", opts["referer"])
+        self.assertNotIn("\n", opts["referer"])
+
+        ack2 = threading.Event()
+        res2 = {}
+        bridge._handle_on_main_thread({"url": "https://example.com/fail.zip"}, ack2, res2)
+        self.assertTrue(ack2.is_set())
+        self.assertFalse(res2["ok"])
+        self.assertEqual(rejected, [("https://example.com/fail.zip", "bad url")])
 
 
 class TestClipboardAndPlatform(unittest.TestCase):
@@ -361,6 +415,147 @@ class TestClipboardAndPlatform(unittest.TestCase):
             self.assertIn("-w", cmd)
             self.assertNotIn("-d", cmd)
             self.assertNotIn("-u", cmd)
+
+    def test_windows_registers_magnet_and_torrent_associations(self):
+        created_keys: dict[tuple[object, str], dict[str, str]] = {}
+
+        class FakeKey:
+            def __init__(self, root, subkey):
+                self.id = (root, subkey)
+                created_keys.setdefault(self.id, {})
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        fake_winreg = SimpleNamespace(
+            HKEY_CURRENT_USER="HKCU",
+            REG_SZ=1,
+            CreateKey=lambda root, subkey: FakeKey(root, subkey),
+            SetValueEx=lambda key, name, reserved, typ, val: created_keys[key.id].__setitem__(name, val),
+        )
+
+        with patch("platform_service.IS_MACOS", False), \
+             patch("platform_service.IS_WINDOWS", True), \
+             patch.dict(sys.modules, {"winreg": fake_winreg}), \
+             patch("platform_service.sys.executable", r"C:\Apps\hydownload managers.exe"), \
+             patch("platform_service.sys.frozen", True, create=True):
+            ok_mag, msg_mag = register_magnet_handler()
+            ok_tor, msg_tor = register_torrent_file_association()
+
+        self.assertTrue(ok_mag, msg_mag)
+        self.assertTrue(ok_tor, msg_tor)
+        expected_cmd = r'"C:\Apps\hydownload managers.exe" "%1"'
+        self.assertEqual(created_keys[("HKCU", r"Software\Classes\.torrent")][""], "HyDownloadManager.Torrent")
+        self.assertEqual(
+            created_keys[("HKCU", r"Software\Classes\HyDownloadManager.Torrent\shell\open\command")][""],
+            expected_cmd,
+        )
+        self.assertEqual(
+            created_keys[("HKCU", r"Software\Classes\magnet\shell\open\command")][""],
+            expected_cmd,
+        )
+
+    def test_windows_handler_partial_failure_reports_independently(self):
+        class OkKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_create_key(root, subkey):
+            if ".torrent" in subkey or "Torrent" in subkey:
+                raise PermissionError("access denied")
+            return OkKey()
+
+        fake_winreg = SimpleNamespace(
+            HKEY_CURRENT_USER="HKCU",
+            REG_SZ=1,
+            CreateKey=fake_create_key,
+            SetValueEx=lambda *a: None,
+        )
+        with patch("platform_service.IS_MACOS", False), \
+             patch("platform_service.IS_WINDOWS", True), \
+             patch.dict(sys.modules, {"winreg": fake_winreg}):
+            ok_all, combined = register_default_handlers()
+
+        self.assertFalse(ok_all)
+        self.assertIn("magnet: URL scheme registered on Windows.", combined)
+        self.assertIn(".torrent file association failed", combined)
+
+    def test_clipboard_monitor_dedups_and_respects_enabled(self):
+        fake_cb = SimpleNamespace(text=lambda: "https://cdn.example.com/movie.zip?token=1")
+        detected = []
+        with patch("clipboard_monitor.QApplication.clipboard", return_value=fake_cb):
+            mon = ClipboardMonitor(enabled=True)
+            mon.link_detected.connect(detected.append)
+            mon.check_now()
+            mon.check_now()  # Duplicate text ignored
+            self.assertEqual(detected, ["https://cdn.example.com/movie.zip?token=1"])
+
+            mon.enabled = False
+            fake_cb.text = lambda: "magnet:?xt=urn:btih:999"
+            mon.check_now()
+            self.assertEqual(len(detected), 1)
+
+    def test_queue_coordinator_poll_refresh_and_inspector_state(self):
+        from download_controller import DownloadStats
+
+        mgr = RepackManager(download_controller=None)
+        qc = QueueCoordinator(ctrl=SimpleNamespace(), repack_mgr=mgr)
+        qc.gids_order = ["meta1"]
+
+        meta_stat = DownloadStats(
+            gid="meta1",
+            name="Ubuntu.iso",
+            status="fetching metadata",
+            total_bytes=0,
+            completed_bytes=0,
+            download_speed=0,
+            upload_speed=0,
+            progress=0.0,
+            eta_seconds=None,
+            connections=0,
+            num_seeders=0,
+            num_peers=3,
+            is_metadata=True,
+            followed_by=["real1"],
+        )
+        real_stat = DownloadStats(
+            gid="real1",
+            name="Ubuntu.iso",
+            status="complete",
+            total_bytes=1024,
+            completed_bytes=1024,
+            download_speed=0,
+            upload_speed=0,
+            progress=100.0,
+            eta_seconds=None,
+            connections=4,
+            num_seeders=2,
+            num_peers=5,
+            is_metadata=False,
+            avg_speed=512,
+            max_speed=1024,
+            bitfield="ffff",
+        )
+        summary, _groups = qc.process_poll_update(
+            [meta_stat, real_stat],
+            {"download_speed": 0, "upload_speed": 0, "num_active": 0},
+        )
+        self.assertEqual(qc.gids_order, ["real1"])
+        self.assertEqual(summary.category_counts["all"], 1)
+        self.assertEqual(summary.category_counts["completed"], 1)
+        self.assertEqual(len(summary.newly_completed), 1)
+        self.assertEqual(summary.newly_completed[0].gid, "real1")
+
+        info = qc.get_inspector_state([("download", "real1")])
+        self.assertEqual(info["bitfield"], "ffff")
+        self.assertTrue(info["is_complete"])
+        self.assertIn("Average", info["stats_text"])
 
 
 if __name__ == "__main__":

@@ -1,99 +1,50 @@
-// background.js — Intercepts downloads and forwards to hydownload managers (127.0.0.1:6801)
+importScripts("pairing.js");
 
-const DEFAULT_SERVER_URL = "http://127.0.0.1:6801/add";
-const DEFAULT_EXTENSIONS = [
-  "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
-  "iso", "dmg", "pkg", "exe", "msi", "bin",
-  "part", "001", "002", "003", "r00", "r01"
-];
+const match = /\.(zip|rar|7z|tar|gz|bz2|xz|iso|dmg|pkg|exe|msi|bin)$/i;
+const volume = /(?:\.part\d+\.(rar|7z|zip)|\.(r\d{2,3}|z\d{2,3}|\d{3,4}))$/i;
 
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.get(["enabled", "extensions", "minSizeMB"], (res) => {
-    const defaults = {};
-    if (res.enabled === undefined) defaults.enabled = true;
-    if (res.extensions === undefined) defaults.extensions = DEFAULT_EXTENSIONS;
-    if (res.minSizeMB === undefined) defaults.minSizeMB = 10;
-    if (Object.keys(defaults).length > 0) {
-      chrome.storage.local.set(defaults);
-    }
+async function sendDownload(item) {
+  const settings = await chrome.storage.local.get({
+    enabled: true, pairingToken: "", minSizeMB: 10, excluded: [], authorized: []
   });
-});
+  if (!settings.enabled || !settings.pairingToken || item.incognito || item.byExtensionId) return;
+  const url = new URL(item.finalUrl || item.url);
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return;
+  if (settings.excluded.includes(url.hostname) || settings.excluded.includes(new URL(item.url).hostname)) return;
+  const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
+  if (!volume.test(item.filename) &&
+      (!match.test(item.filename) || (size > 0 && size < settings.minSizeMB * 1048576))) return;
+  let session = await isPaired(settings.pairingToken);
+  if (!session) return;
 
-chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-  chrome.storage.local.get(["enabled", "extensions", "minSizeMB", "pairingToken"], async (res) => {
+  const data = {url: url.href, filename: item.filename, requestId: crypto.randomUUID()};
+  if (url.protocol === "https:" && settings.authorized.includes(url.hostname)) {
+    const allowed = await chrome.permissions.contains({permissions: ["cookies"], origins: [url.origin+"/*"]});
+    if (!allowed) return;
+    const cookies = await chrome.cookies.getAll({url: url.href});
+    data.cookies = cookies.map(c => c.name+"="+c.value).join("; ");
+    data.allowCredentials = true;
+  }
+  // Retries use the same ID so a lost response cannot enqueue another transfer.
+  for (let attempt=0; attempt<2; attempt++) {
     try {
-      const isEnabled = res.enabled !== false;
-      const pairingToken = (res.pairingToken || "").trim();
-      if (!isEnabled || !pairingToken) {
-        suggest();
-        return;
-      }
-
-      const filename = item.filename || "";
-      const ext = filename.includes(".") ? filename.split(".").pop().toLowerCase() : "";
-      const extensions = res.extensions || DEFAULT_EXTENSIONS;
-      const isMatchedExt = extensions.includes(ext);
-      const isMultipart =
-        /\.part\d+\.(rar|7z|zip|exe)$/i.test(filename) ||
-        /\.(r\d{2,3}|z\d{2,3}|\d{3,4})$/i.test(filename);
-
-      if (!isMatchedExt && !isMultipart) {
-        suggest();
-        return;
-      }
-
-      // Enforce minSizeMB when fileSize is known (multipart archives always bypass minSizeMB)
-      const minSizeMB = typeof res.minSizeMB === "number" ? res.minSizeMB : 10;
-      const minSizeBytes = minSizeMB * 1024 * 1024;
-      if (!isMultipart && item.fileSize > 0 && item.fileSize < minSizeBytes) {
-        suggest();
-        return;
-      }
-
-      // Use finalUrl (post-redirect) so cookies are only fetched for the final destination
-      const targetUrl = item.finalUrl || item.url;
-      if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
-        suggest();
-        return;
-      }
-
-      let cookieHeader = "";
-      try {
-        const cookies = await chrome.cookies.getAll({ url: targetUrl });
-        cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join("; ");
-      } catch (e) {
-        console.warn("Could not retrieve cookies for finalUrl:", e);
-      }
-
-      const response = await fetch(DEFAULT_SERVER_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-HyDownload-Token": pairingToken
-        },
-        body: JSON.stringify({
-          url: targetUrl,
-          filename: filename,
-          referrer: item.referrer || "",
-          fileSize: item.fileSize || 0,
-          cookies: cookieHeader
-        })
+      const r = await fetch(base + "/add", {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(8500),
+        headers: {"Content-Type":"application/json", "X-HyDownload-Token":session},
+        body: JSON.stringify(data)
       });
-
-      if (response.ok) {
-        chrome.downloads.cancel(item.id, () => {
-          void chrome.runtime.lastError;
-          suggest();
-        });
-      } else {
-        console.warn(`[hydownload managers] Desktop app returned ${response.status}; falling back to browser.`);
-        suggest();
+      if (r.ok && (await r.json()).status === "queued") {
+        await chrome.downloads.cancel(item.id);
       }
-    } catch (err) {
-      console.warn(`[hydownload managers] Desktop app unreachable; falling back to browser.`, err);
-      suggest();
+      return;
+    } catch {
+      if (attempt) return;
+      session = await isPaired(settings.pairingToken);
+      if (!session) return;
     }
-  });
-
+  }
+}
+chrome.downloads.onDeterminingFilename.addListener((item,suggest) => {
+  sendDownload(item).catch(() => {}).finally(() => suggest());
   return true;
 });

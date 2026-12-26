@@ -1,29 +1,14 @@
-"""
-ui_components.py — Custom Workstation Widgets, Delegates, Icons & Dialogs
-=========================================================================
-Self-contained, cross-platform PyQt6 components using pure QPainter & QSS.
-No OS-specific window hacks; runs identically on macOS and Windows.
-"""
+"""Shared Qt controls, icons, transfer rendering, and dialogs."""
 
 from __future__ import annotations
 
 from collections import deque
-from pathlib import Path
-from typing import Optional
+from functools import lru_cache
+from urllib.parse import urlsplit
 
-from PyQt6.QtCore import (
-    QModelIndex,
-    QPointF,
-    QRect,
-    QRectF,
-    QSize,
-    Qt,
-    pyqtSignal,
-)
+from PyQt6.QtCore import QModelIndex, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
-    QDragEnterEvent,
-    QDropEvent,
     QFont,
     QFontDatabase,
     QFontMetrics,
@@ -36,34 +21,36 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QStyle,
     QStyledItemDelegate,
+    QTabWidget,
     QTextEdit,
+    QTreeWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from download_controller import DownloadStats, DownloadType
+from download_controller import DownloadType
 from platform_service import (
     get_resource_path,
-    get_reveal_label,
     get_sleep_label,
     register_magnet_handler,
-    reveal_in_file_manager,
+    register_torrent_file_association,
 )
-from repack_manager import RepackManager
 
-# ── Exact 5-Color Palette Constants ──────────────────────────────────────
 COLOR_CANVAS       = "#08090A"
 COLOR_SURFACE      = "#121415"
 COLOR_SURFACE_ALT  = "#181A1B"
@@ -76,21 +63,17 @@ COLOR_MUTED        = "#9CA3AF"
 COLOR_BLUE         = "#2660A4"
 COLOR_VERDIGRIS    = "#1B998B"
 COLOR_ERROR        = "#D9534F"
-COLOR_WARN         = "#D29922"
+COLOR_WARN = "#D29922"
 
-# ── Custom Tree Item Roles ───────────────────────────────────────────────
-ROLE_KIND          = Qt.ItemDataRole.UserRole + 1   # "download" | "repack_group" | "repack_part"
-ROLE_ID            = Qt.ItemDataRole.UserRole + 2   # gid or group_id
-ROLE_PROTOCOL      = Qt.ItemDataRole.UserRole + 3   # "TORRENT" | "HTTP 16x" | "ARCHIVE" | ""
-ROLE_PROGRESS      = Qt.ItemDataRole.UserRole + 4   # float 0..100
-ROLE_IS_COMPLETE   = Qt.ItemDataRole.UserRole + 5   # bool
-ROLE_ETA_BADGE     = Qt.ItemDataRole.UserRole + 6   # str or "" (e.g. "Verifying SHA-256")
-ROLE_STATUS_RAW    = Qt.ItemDataRole.UserRole + 7   # str ("active", "paused", "error", ...)
+ROLE_KIND = Qt.ItemDataRole.UserRole + 1
+ROLE_ID = Qt.ItemDataRole.UserRole + 2
+ROLE_PROTOCOL = Qt.ItemDataRole.UserRole + 3
+ROLE_PROGRESS = Qt.ItemDataRole.UserRole + 4
+ROLE_IS_COMPLETE = Qt.ItemDataRole.UserRole + 5
+ROLE_ETA_BADGE = Qt.ItemDataRole.UserRole + 6
+ROLE_STATUS_RAW = Qt.ItemDataRole.UserRole + 7
 
 
-# ════════════════════════════════════════════════════════════════════════
-#  Cross-Platform Typography Configuration
-# ════════════════════════════════════════════════════════════════════════
 
 def _pick_font_family(candidates: list[str], fallback: str) -> str:
     available = set(QFontDatabase.families())
@@ -107,14 +90,14 @@ def configure_fonts(app: QApplication) -> tuple[str, str]:
     Returns (ui_font_family, mono_font_family).
     """
     ui_family = _pick_font_family(
-        ["SF Pro Display", "Segoe UI", "Inter", "Helvetica Neue", "Arial"],
+        ["Inter", "SF Pro Text", "Segoe UI", "Helvetica Neue", "Arial"],
         app.font().family(),
     )
     mono_family = _pick_font_family(
         ["SF Mono", "JetBrains Mono", "Consolas", "Menlo", "Courier New"],
         "monospace",
     )
-    ui_font = QFont(ui_family, 13)
+    ui_font = QFont(ui_family, 11)
     ui_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     app.setFont(ui_font)
     return ui_family, mono_family
@@ -129,13 +112,12 @@ def make_mono_font(mono_family: str, size: int = 12, bold: bool = False) -> QFon
     return f
 
 
-# ════════════════════════════════════════════════════════════════════════
-#  Crisp Vector Icon Factory (Cross-Platform QPainter)
-# ════════════════════════════════════════════════════════════════════════
 
+@lru_cache(maxsize=96)
 def make_vector_icon(kind: str, color: str = COLOR_TEXT, size: int = 16) -> QIcon:
     """Draw crisp 1.5px stroke outline icons identically on macOS & Windows."""
-    pm = QPixmap(size, size)
+    pm = QPixmap(size * 2, size * 2)
+    pm.setDevicePixelRatio(2.0)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -169,8 +151,14 @@ def make_vector_icon(kind: str, color: str = COLOR_TEXT, size: int = 16) -> QIco
 
     elif kind == "gear":
         cx, cy = s * 0.5, s * 0.5
-        p.drawEllipse(QPointF(cx, cy), s * 0.14, s * 0.14)
-        p.drawEllipse(QPointF(cx, cy), s * 0.32, s * 0.32)
+        for angle in range(0, 360, 60):
+            p.save()
+            p.translate(cx, cy)
+            p.rotate(angle)
+            p.drawLine(QPointF(0, -s * .38), QPointF(0, -s * .28))
+            p.restore()
+        p.drawEllipse(QPointF(cx, cy), s * .27, s * .27)
+        p.drawEllipse(QPointF(cx, cy), s * .10, s * .10)
 
     elif kind == "all":
         w = s * 0.26
@@ -230,19 +218,250 @@ def make_vector_icon(kind: str, color: str = COLOR_TEXT, size: int = 16) -> QIco
         p.drawLine(QPointF(s * 0.24, s * 0.38), QPointF(s * 0.5, s * 0.64))
         p.drawLine(QPointF(s * 0.5, s * 0.64), QPointF(s * 0.76, s * 0.38))
 
+    elif kind == "chevron_right":
+        p.drawLine(QPointF(s * .38, s * .24), QPointF(s * .64, s * .5))
+        p.drawLine(QPointF(s * .64, s * .5), QPointF(s * .38, s * .76))
+
     elif kind == "terminal":
         p.drawRoundedRect(QRectF(m, s * 0.22, s - 2 * m, s * 0.56), 2.0, 2.0)
         p.drawLine(QPointF(s * 0.30, s * 0.42), QPointF(s * 0.42, s * 0.52))
         p.drawLine(QPointF(s * 0.42, s * 0.52), QPointF(s * 0.30, s * 0.62))
         p.drawLine(QPointF(s * 0.48, s * 0.62), QPointF(s * 0.66, s * 0.62))
 
+    elif kind == "plus":
+        p.drawLine(QPointF(s * .5, m), QPointF(s * .5, s - m))
+        p.drawLine(QPointF(m, s * .5), QPointF(s - m, s * .5))
+
+    elif kind == "search":
+        p.drawEllipse(QPointF(s * .43, s * .43), s * .25, s * .25)
+        p.drawLine(QPointF(s * .61, s * .61), QPointF(s * .84, s * .84))
+
+    elif kind == "more":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        for x in (.24, .5, .76):
+            p.drawEllipse(QPointF(s * x, s * .5), s * .055, s * .055)
+
+    elif kind == "retry":
+        p.drawArc(QRectF(s * .2, s * .2, s * .6, s * .6), 48 * 16, 290 * 16)
+        p.drawLine(QPointF(s * .9, s * .23), QPointF(s * .72, s * .34))
+        p.drawLine(QPointF(s * .72, s * .34), QPointF(s * .72, s * .15))
+
+    elif kind == "clock":
+        p.drawEllipse(QPointF(s * .5, s * .5), s * .34, s * .34)
+        p.drawLine(QPointF(s * .5, s * .5), QPointF(s * .5, s * .29))
+        p.drawLine(QPointF(s * .5, s * .5), QPointF(s * .66, s * .57))
+
+    elif kind == "alert":
+        p.drawEllipse(QPointF(s * .5, s * .5), s * .34, s * .34)
+        p.drawLine(QPointF(s * .5, s * .31), QPointF(s * .5, s * .53))
+        p.drawPoint(QPointF(s * .5, s * .67))
+
     p.end()
     return QIcon(pm)
 
 
+
+class SparklineWidget(QWidget):
+    """Live transfer throughput over a rolling sample window."""
+
+    def __init__(self, max_points: int = 60, parent=None):
+        super().__init__(parent)
+        self._samples: deque[float] = deque([0.0] * max_points, maxlen=max_points)
+        self.setMinimumHeight(86)
+
+    def push_sample(self, bytes_per_sec: float):
+        self._samples.append(max(0.0, float(bytes_per_sec)))
+        self.update()
+
+    def clear_samples(self):
+        for i in range(len(self._samples)):
+            self._samples[i] = 0.0
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        r = self.rect().adjusted(1, 1, -1, -1)
+        # Subtle grid background
+        p.setPen(QPen(QColor(COLOR_GRID), 1.0))
+        rows = 4
+        cols = 12
+        for i in range(1, rows):
+            y = r.top() + (r.height() * i) / rows
+            p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+        for j in range(1, cols):
+            x = r.left() + (r.width() * j) / cols
+            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+
+        p.drawRoundedRect(QRectF(r), 4.0, 4.0)
+
+        pts = list(self._samples)
+        if not pts:
+            return
+
+        peak = max(max(pts), 1024.0)  # minimum 1 KB/s scale so flatline sits cleanly at bottom
+        n = len(pts)
+        step_x = r.width() / max(1, n - 1)
+
+        line_path = QPainterPath()
+        fill_path = QPainterPath()
+
+        for idx, val in enumerate(pts):
+            x = r.left() + idx * step_x
+            norm = min(1.0, val / (peak * 1.15))
+            y = r.bottom() - 4 - norm * (r.height() - 10)
+            if idx == 0:
+                line_path.moveTo(x, y)
+                fill_path.moveTo(x, r.bottom())
+                fill_path.lineTo(x, y)
+            else:
+                line_path.lineTo(x, y)
+                fill_path.lineTo(x, y)
+
+        fill_path.lineTo(r.right(), r.bottom())
+        fill_path.closeSubpath()
+
+        # Subtle solid-alpha fill (no neon glow)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(91, 140, 255, 38))
+        p.drawPath(fill_path)
+
+        pen = QPen(QColor(COLOR_BLUE), 2.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(line_path)
+
+
 # ════════════════════════════════════════════════════════════════════════
-#  Sidebar Category Pill Button
+#  16-Segment Connection Chunk Map Visualizer
 # ════════════════════════════════════════════════════════════════════════
+
+class ChunkMapWidget(QWidget):
+    """
+    16-segment horizontal block visualizer:
+      - Uses aria2's real piece bitfield hex string when available.
+      - Falls back to a segmented progress indicator when bitfield is absent.
+    """
+
+    SEGMENTS = 16
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._progress: float = 0.0
+        self._active_conns: int = 0
+        self._is_complete: bool = False
+        self._bitfield: str = ""
+        self._segment_states: list[int] = [0] * self.SEGMENTS  # 0=empty, 1=partial/active, 2=complete
+        self.setMinimumHeight(42)
+
+    @property
+    def has_real_bitfield(self) -> bool:
+        return bool(self._bitfield)
+
+    def update_state(self, progress: float, active_conns: int, is_complete: bool, bitfield: str = ""):
+        self._progress = max(0.0, min(100.0, progress))
+        self._active_conns = max(0, active_conns)
+        self._is_complete = is_complete
+        self._bitfield = (bitfield or "").strip()
+        self._segment_states = self._compute_segments()
+        self.update()
+
+    def _compute_segments(self) -> list[int]:
+        if self._is_complete:
+            return [2] * self.SEGMENTS
+
+        if self._bitfield:
+            try:
+                bits = "".join(f"{int(ch, 16):04b}" for ch in self._bitfield)
+                if bits:
+                    states: list[int] = []
+                    n = len(bits)
+                    for i in range(self.SEGMENTS):
+                        start = (i * n) // self.SEGMENTS
+                        end = max(start + 1, ((i + 1) * n) // self.SEGMENTS)
+                        slice_bits = bits[start:end]
+                        ones = slice_bits.count("1")
+                        if ones == len(slice_bits):
+                            states.append(2)
+                        elif ones > 0:
+                            states.append(1)
+                        else:
+                            states.append(0)
+                    return states
+            except ValueError:
+                pass
+
+        # Fallback segmented progress bar when aria2 bitfield is not yet available
+        completed_blocks = int((self._progress / 100.0) * self.SEGMENTS)
+        active_blocks = 1 if (self._active_conns > 0 and completed_blocks < self.SEGMENTS) else 0
+        out: list[int] = []
+        for i in range(self.SEGMENTS):
+            if i < completed_blocks:
+                out.append(2)
+            elif i < completed_blocks + active_blocks:
+                out.append(1)
+            else:
+                out.append(0)
+        return out
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        r = self.rect()
+        gap = 5
+        total_gaps = (self.SEGMENTS - 1) * gap
+        block_w = max(8.0, (r.width() - total_gaps) / self.SEGMENTS)
+        block_h = min(32.0, float(r.height() - 4))
+        y = r.top() + (r.height() - block_h) / 2.0
+
+        p.setPen(Qt.PenStyle.NoPen)
+        for i, state in enumerate(self._segment_states):
+            x = r.left() + i * (block_w + gap)
+            if state == 2:
+                color = COLOR_VERDIGRIS
+            elif state == 1:
+                color = COLOR_BLUE
+            else:
+                color = COLOR_BORDER
+            p.setBrush(QColor(color))
+            p.drawRoundedRect(QRectF(x, y, block_w, block_h), 4.0, 4.0)
+
+
+
+def label(text: str = "", style: str = "") -> QLabel:
+    widget = QLabel(text)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    if style:
+        widget.setObjectName(style)
+    return widget
+
+
+def icon_button(icon: str, text: str) -> QPushButton:
+    button = QPushButton()
+    button.setObjectName("IconButton")
+    button.setFixedSize(34, 34)
+    button.setIcon(make_vector_icon(icon, COLOR_MUTED))
+    button.setIconSize(QSize(16, 16))
+    button.setToolTip(text)
+    button.setAccessibleName(text)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    return button
+
+
+class ProfilePicker(QComboBox):
+    """Keep the profile control's indicator visible on light and dark hosts."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        icon_rect = QRect(self.width() - 23, self.height() // 2 - 6, 12, 12)
+        make_vector_icon("chevron_down", COLOR_MUTED, 12).paint(painter, icon_rect)
+
 
 class SidebarNavButton(QFrame):
     """Clickable category row inside the Grey Olive (#798478) sidebar."""
@@ -477,531 +696,362 @@ class TransferItemDelegate(QStyledItemDelegate):
             painter.setBrush(QColor(fill_color))
             painter.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), 3.0, 3.0)
 
-        # Percentage label
-        painter.setFont(make_mono_font(self.mono_family, 11))
-        painter.setPen(QColor(COLOR_TEXT))
-        pct_rect = QRect(bar_x + bar_w + 8, rect.top(), pct_w, rect.height())
-        painter.drawText(pct_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                         f"{int(round(pct))}%")
+
+    @staticmethod
+    def row_action(index):
+        primary = index.siblingAtColumn(0)
+        eta = index.siblingAtColumn(3)
+        status = eta.data(ROLE_STATUS_RAW)
+        if primary.data(ROLE_KIND) == "repack_part":
+            return ""
+        if eta.data(ROLE_ETA_BADGE) == "Paused":
+            return "play"
+        if status in ("active", "waiting", "seeding", "queued", "downloading", "fetching metadata"):
+            if index.siblingAtColumn(4).data(ROLE_IS_COMPLETE) and status != "seeding":
+                return ""
+            return "pause"
+        if status in ("paused", "error", "authentication required", "retrying"):
+            return "retry" if status in ("error", "authentication required") else "play"
+        return ""
 
 
-# ════════════════════════════════════════════════════════════════════════
-#  Throughput Telemetry Sparkline (QPainter)
-# ════════════════════════════════════════════════════════════════════════
+class TransferTree(QTreeWidget):
+    row_action_requested = pyqtSignal(str)
 
-class SparklineWidget(QWidget):
-    """Real-time speed sparkline drawn with a crisp #2660A4 stroke over #1C1F20 grid."""
-
-    def __init__(self, max_points: int = 60, parent=None):
-        super().__init__(parent)
-        self._samples: deque[float] = deque([0.0] * max_points, maxlen=max_points)
-        self.setMinimumHeight(86)
-
-    def push_sample(self, bytes_per_sec: float):
-        self._samples.append(max(0.0, float(bytes_per_sec)))
-        self.update()
-
-    def clear_samples(self):
-        for i in range(len(self._samples)):
-            self._samples[i] = 0.0
-        self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        r = self.rect().adjusted(1, 1, -1, -1)
-        # Subtle grid background
-        p.setPen(QPen(QColor(COLOR_GRID), 1.0))
-        rows = 4
-        cols = 12
-        for i in range(1, rows):
-            y = r.top() + (r.height() * i) / rows
-            p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-        for j in range(1, cols):
-            x = r.left() + (r.width() * j) / cols
-            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
-
-        p.drawRoundedRect(QRectF(r), 4.0, 4.0)
-
-        pts = list(self._samples)
-        if not pts:
+    def drawBranches(self, painter, rect, index):
+        if not self.model().hasChildren(index):
             return
+        glyph = "chevron_down" if self.isExpanded(index) else "chevron_right"
+        icon_rect = QRect(rect.right() - 13, rect.center().y() - 5, 11, 11)
+        make_vector_icon(glyph, COLOR_MUTED, 11).paint(painter, icon_rect)
 
-        peak = max(max(pts), 1024.0)  # minimum 1 KB/s scale so flatline sits cleanly at bottom
-        n = len(pts)
-        step_x = r.width() / max(1, n - 1)
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.row_action_requested.emit("details")
+            return
+        if event.key() == Qt.Key.Key_Space:
+            index = self.currentIndex()
+            if index.isValid():
+                action = self.itemDelegate().row_action(index)
+                if action:
+                    self.row_action_requested.emit(action)
+                    return
+        super().keyPressEvent(event)
 
-        line_path = QPainterPath()
-        fill_path = QPainterPath()
-
-        for idx, val in enumerate(pts):
-            x = r.left() + idx * step_x
-            norm = min(1.0, val / (peak * 1.15))
-            y = r.bottom() - 4 - norm * (r.height() - 10)
-            if idx == 0:
-                line_path.moveTo(x, y)
-                fill_path.moveTo(x, r.bottom())
-                fill_path.lineTo(x, y)
-            else:
-                line_path.lineTo(x, y)
-                fill_path.lineTo(x, y)
-
-        fill_path.lineTo(r.right(), r.bottom())
-        fill_path.closeSubpath()
-
-        # Subtle solid-alpha fill (no neon glow)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(38, 96, 164, 38))
-        p.drawPath(fill_path)
-
-        # Crisp #2660A4 Baltic Blue line
-        pen = QPen(QColor(COLOR_BLUE), 2.0)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(line_path)
-
-
-# ════════════════════════════════════════════════════════════════════════
-#  16-Segment Connection Chunk Map Visualizer
-# ════════════════════════════════════════════════════════════════════════
-
-class ChunkMapWidget(QWidget):
-    """
-    16-segment horizontal block visualizer:
-      - Uses aria2's real piece bitfield hex string when available.
-      - Falls back to a segmented progress indicator when bitfield is absent.
-    """
-
-    SEGMENTS = 16
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._progress: float = 0.0
-        self._active_conns: int = 0
-        self._is_complete: bool = False
-        self._bitfield: str = ""
-        self._segment_states: list[int] = [0] * self.SEGMENTS  # 0=empty, 1=partial/active, 2=complete
-        self.setMinimumHeight(42)
-
-    @property
-    def has_real_bitfield(self) -> bool:
-        return bool(self._bitfield)
-
-    def update_state(self, progress: float, active_conns: int, is_complete: bool, bitfield: str = ""):
-        self._progress = max(0.0, min(100.0, progress))
-        self._active_conns = max(0, active_conns)
-        self._is_complete = is_complete
-        self._bitfield = (bitfield or "").strip()
-        self._segment_states = self._compute_segments()
-        self.update()
-
-    def _compute_segments(self) -> list[int]:
-        if self._is_complete:
-            return [2] * self.SEGMENTS
-
-        if self._bitfield:
-            try:
-                bits = "".join(f"{int(ch, 16):04b}" for ch in self._bitfield)
-                if bits:
-                    states: list[int] = []
-                    n = len(bits)
-                    for i in range(self.SEGMENTS):
-                        start = (i * n) // self.SEGMENTS
-                        end = max(start + 1, ((i + 1) * n) // self.SEGMENTS)
-                        slice_bits = bits[start:end]
-                        ones = slice_bits.count("1")
-                        if ones == len(slice_bits):
-                            states.append(2)
-                        elif ones > 0:
-                            states.append(1)
-                        else:
-                            states.append(0)
-                    return states
-            except ValueError:
-                pass
-
-        # Fallback segmented progress bar when aria2 bitfield is not yet available
-        completed_blocks = int((self._progress / 100.0) * self.SEGMENTS)
-        active_blocks = 1 if (self._active_conns > 0 and completed_blocks < self.SEGMENTS) else 0
-        out: list[int] = []
-        for i in range(self.SEGMENTS):
-            if i < completed_blocks:
-                out.append(2)
-            elif i < completed_blocks + active_blocks:
-                out.append(1)
-            else:
-                out.append(0)
-        return out
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        r = self.rect()
-        gap = 5
-        total_gaps = (self.SEGMENTS - 1) * gap
-        block_w = max(8.0, (r.width() - total_gaps) / self.SEGMENTS)
-        block_h = min(32.0, float(r.height() - 4))
-        y = r.top() + (r.height() - block_h) / 2.0
-
-        p.setPen(Qt.PenStyle.NoPen)
-        for i, state in enumerate(self._segment_states):
-            x = r.left() + i * (block_w + gap)
-            if state == 2:
-                color = COLOR_VERDIGRIS
-            elif state == 1:
-                color = COLOR_BLUE
-            else:
-                color = COLOR_BORDER
-            p.setBrush(QColor(color))
-            p.drawRoundedRect(QRectF(x, y, block_w, block_h), 4.0, 4.0)
-
-
-# ════════════════════════════════════════════════════════════════════════
-#  Add Download Modal (Batch URLs, Magnets, .torrent Drag-and-Drop, Repacks)
-# ════════════════════════════════════════════════════════════════════════
 
 class AddDownloadDialog(QDialog):
-    """
-    Unified modal supporting:
-      - Single or batch HTTP/HTTPS URLs (one per line)
-      - Magnet links
-      - .torrent file drag-and-drop or browse
-      - Automatic multi-part split archive detection (.part01.rar, .001, etc.)
-      - Output folder selection (persisted by MainWindow)
-    """
+    """Collect links, torrent files, and options for detected split archives."""
 
-    def __init__(
-        self,
-        parent=None,
-        default_dir: Path | str = Path.home() / "Downloads",
-        initial_text: str = "",
-        repack_mgr: Optional[RepackManager] = None,
-    ):
+    def __init__(self, parent, default_dir, initial_text="", parse_archives=None):
         super().__init__(parent)
-        self.setWindowTitle("Add URL / Magnet / Batch")
-        self.setMinimumWidth(620)
+        self.setWindowTitle("New Download")
+        self.setMinimumWidth(530)
         self.setAcceptDrops(True)
-        self._repack_mgr = repack_mgr
-
+        self._parse_archives = parse_archives
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(12)
-
-        lbl_hint = QLabel("Paste one or more HTTP/HTTPS URLs, magnet links, or drop a .torrent file below:")
-        lbl_hint.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px;")
-        layout.addWidget(lbl_hint)
-
+        layout.addWidget(label("New Download", "DialogTitle"))
+        layout.addWidget(label("Paste one link per line or drop a .torrent file.", "Muted"))
         self.input_edit = QTextEdit()
-        self.input_edit.setPlaceholderText(
-            "https://example.com/archive.zip\n"
-            "magnet:?xt=urn:btih:...\n"
-            "Or paste multi-part archive links (.part01.rar ... .part30.rar)"
-        )
-        self.input_edit.setMinimumHeight(110)
-        self.input_edit.setMaximumHeight(160)
-        if initial_text:
-            self.input_edit.setPlainText(initial_text)
+        self.input_edit.setAcceptRichText(False)
+        self.input_edit.setPlaceholderText("https://… or magnet:?…")
+        self.input_edit.setAccessibleName("Download sources")
+        self.input_edit.setMinimumHeight(114)
         layout.addWidget(self.input_edit)
+        row = QHBoxLayout()
+        self.lbl_detected = label(style="Muted")
+        row.addWidget(self.lbl_detected, 1)
+        torrent = QPushButton("Browse .torrent…")
+        torrent.clicked.connect(self._browse_torrent)
+        row.addWidget(torrent)
+        layout.addLayout(row)
 
-        # Browse torrent + detection badge row
-        row_src = QHBoxLayout()
-        self.lbl_detected = QLabel("Enter URLs, magnet URI, or drop a .torrent file")
-        self.lbl_detected.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px;")
-        row_src.addWidget(self.lbl_detected, stretch=1)
-
-        btn_torrent = QPushButton("Browse .torrent…")
-        btn_torrent.clicked.connect(self._browse_torrent)
-        row_src.addWidget(btn_torrent)
-        layout.addLayout(row_src)
-
-        # Output directory
-        row_dir = QHBoxLayout()
-        lbl_dir = QLabel("Save To:")
-        lbl_dir.setFixedWidth(64)
-        row_dir.addWidget(lbl_dir)
-
+        layout.addWidget(label("Save to"))
+        row = QHBoxLayout()
         self.dir_field = QLineEdit(str(default_dir))
-        row_dir.addWidget(self.dir_field, stretch=1)
+        self.dir_field.setAccessibleName("Download folder")
+        choose = QPushButton("Choose…")
+        choose.clicked.connect(lambda: choose_folder(self, self.dir_field))
+        row.addWidget(self.dir_field, 1)
+        row.addWidget(choose)
+        layout.addLayout(row)
 
-        btn_dir = QPushButton("Choose…")
-        btn_dir.clicked.connect(self._browse_dir)
-        row_dir.addWidget(btn_dir)
-        layout.addLayout(row_dir)
-
-        # Archive batch options (shown when multi-part links are detected)
-        self.grp_archive = QGroupBox("Split Archive Batch Options")
-        arch_row = QHBoxLayout(self.grp_archive)
-        self.chk_sequential = QCheckBox("Sequential Queue (1 part at a time)")
-        self.chk_sequential.setChecked(True)
-        arch_row.addWidget(self.chk_sequential)
-
-        self.chk_auto_verify = QCheckBox("Verify Checksums (SHA-256 / MD5)")
+        self.grp_archive = QGroupBox("Split archive options")
+        archive = QVBoxLayout(self.grp_archive)
+        self.chk_sequential = QCheckBox("Download one part at a time")
+        self.chk_auto_verify = QCheckBox("Verify checksums where available")
         self.chk_auto_verify.setChecked(True)
-        arch_row.addWidget(self.chk_auto_verify)
-
-        self.chk_auto_extract = QCheckBox("Auto-Extract (7z)")
-        self.chk_auto_extract.setChecked(True)
-        arch_row.addWidget(self.chk_auto_extract)
-        self.grp_archive.setVisible(False)
+        self.chk_auto_extract = QCheckBox("Extract automatically after download")
+        for checkbox in (self.chk_sequential, self.chk_auto_verify, self.chk_auto_extract):
+            archive.addWidget(checkbox)
         layout.addWidget(self.grp_archive)
 
-        # Action buttons
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        btn_cancel = QPushButton("Cancel")
-        btn_cancel.clicked.connect(self.reject)
-        btn_row.addWidget(btn_cancel)
-
-        self.btn_add = QPushButton("Start Download")
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.btn_add = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.btn_add.setText("Add to Queue")
         self.btn_add.setObjectName("DialogPrimaryBtn")
-        self.btn_add.clicked.connect(self.accept)
-        btn_row.addWidget(self.btn_add)
-        layout.addLayout(btn_row)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
         self.input_edit.textChanged.connect(self._on_text_changed)
-        if initial_text:
-            self._on_text_changed()
+        self.input_edit.setPlainText(initial_text)
+        self._on_text_changed()
+        self.input_edit.setFocus()
 
-    # ── Drag & Drop for .torrent files ───────────────────────────────────
-
-    def dragEnterEvent(self, event: QDragEnterEvent):
+    def dragEnterEvent(self, event):
         if event.mimeData().hasUrls() or event.mimeData().hasText():
             event.acceptProposedAction()
 
-    def dropEvent(self, event: QDropEvent):
-        if event.mimeData().hasUrls():
-            lines = [u.toLocalFile() or u.toString() for u in event.mimeData().urls()]
-            existing = self.input_edit.toPlainText().strip()
-            combined = "\n".join([existing] + lines) if existing else "\n".join(lines)
-            self.input_edit.setPlainText(combined.strip())
-        elif event.mimeData().hasText():
-            self.input_edit.setPlainText(event.mimeData().text().strip())
+    def dropEvent(self, event):
+        payload = event.mimeData()
+        lines = [u.toLocalFile() or u.toString() for u in payload.urls()] if payload.hasUrls() else [payload.text()]
+        self.input_edit.setPlainText("\n".join(filter(None, [self.input_edit.toPlainText().strip(), *lines])))
+        event.acceptProposedAction()
 
     def _browse_torrent(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Open Torrent File", "", "Torrent Files (*.torrent);;All (*)")
-        if p:
-            self.input_edit.setPlainText(p)
-
-    def _browse_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "Select Download Directory", self.dir_field.text())
-        if d:
-            self.dir_field.setText(d)
-
-    def is_multipart_batch(self) -> bool:
-        lines = [l.strip() for l in self.input_edit.toPlainText().splitlines() if l.strip()]
-        if len(lines) < 2 or not self._repack_mgr:
-            return False
-        clusters = self._repack_mgr.parse_links_blob(self.input_edit.toPlainText())
-        return any(len(items) >= 2 for items in clusters.values())
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open Torrent Files", "", "Torrent Files (*.torrent)")
+        if paths:
+            self.input_edit.setPlainText("\n".join(paths))
 
     def _on_text_changed(self):
         raw = self.input_edit.toPlainText().strip()
-        lines = [l.strip() for l in raw.splitlines() if l.strip()]
-        if not lines:
-            self.lbl_detected.setText("Enter URLs, magnet URI, or drop a .torrent file")
-            self.lbl_detected.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px;")
-            self.grp_archive.setVisible(False)
-            return
-
-        if self.is_multipart_batch():
-            clusters = self._repack_mgr.parse_links_blob(raw)
-            total_parts = sum(len(v) for v in clusters.values())
-            self.lbl_detected.setText(f"Archive Batch Detected: {len(clusters)} group(s), {total_parts} parts")
-            self.lbl_detected.setStyleSheet(f"color: {COLOR_VERDIGRIS}; font-weight: 600; font-size: 12px;")
-            self.grp_archive.setVisible(True)
-            return
-
-        self.grp_archive.setVisible(False)
-        if len(lines) == 1:
+        lines = [line.strip("<>\"' \t") for line in raw.splitlines() if line.strip()]
+        groups = self._parse_archives(raw) if self._parse_archives and len(lines) > 1 else {}
+        self.grp_archive.setVisible(bool(groups))
+        self.btn_add.setEnabled(bool(lines))
+        if groups:
+            parts = sum(len(group) for group in groups.values())
+            count = len(groups)
+            self.lbl_detected.setText(f"{count} archive {'group' if count == 1 else 'groups'} · {parts} parts")
+        elif len(lines) == 1:
             try:
-                dt = DownloadType.detect(lines[0])
-                labels = {
-                    DownloadType.HTTP: "Direct HTTP/HTTPS Link (16x Multi-Chunk)",
-                    DownloadType.MAGNET: "BitTorrent Magnet Link",
-                    DownloadType.TORRENT: "Local BitTorrent File",
-                }
-                self.lbl_detected.setText(labels.get(dt, str(dt)))
-                self.lbl_detected.setStyleSheet(f"color: {COLOR_VERDIGRIS}; font-weight: 600; font-size: 12px;")
+                dtype = DownloadType.detect(lines[0])
+                self.lbl_detected.setText({
+                    DownloadType.HTTP: "Direct download", DownloadType.MAGNET: "Magnet link",
+                    DownloadType.TORRENT: "Torrent file",
+                }[dtype])
             except ValueError:
-                self.lbl_detected.setText("Unrecognized URL or file path")
-                self.lbl_detected.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px;")
+                self.lbl_detected.setText("Enter a valid URL or torrent file")
+                self.btn_add.setEnabled(False)
         else:
-            self.lbl_detected.setText(f"Batch Queue: {len(lines)} transfer(s)")
-            self.lbl_detected.setStyleSheet(f"color: {COLOR_BLUE}; font-weight: 600; font-size: 12px;")
+            self.lbl_detected.setText(f"{len(lines)} sources" if lines else "")
 
 
-# ════════════════════════════════════════════════════════════════════════
-#  Settings & Browser Extension Modal
-# ════════════════════════════════════════════════════════════════════════
+def choose_folder(parent, field: QLineEdit):
+    directory = QFileDialog.getExistingDirectory(parent, "Choose Download Folder", field.text())
+    if directory:
+        field.setText(directory)
+
 
 class SettingsDialog(QDialog):
-    """Application settings, sleep guard, clipboard monitor, and browser extension guide."""
+    rotate_requested = pyqtSignal()
 
-    def __init__(
-        self,
-        parent=None,
-        download_dir: Path | str = "",
-        clipboard_enabled: bool = True,
-        sleep_enabled: bool = True,
-        pairing_token: str = "",
-    ):
+    def __init__(self, parent, download_dir, clipboard_enabled, sleep_enabled, pairing_token,
+                 endpoint, seed, diagnostics):
         super().__init__(parent)
-        self.setWindowTitle("Settings & Browser Integration")
-        self.setMinimumWidth(580)
-
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(600)
+        self.resize(635, 430)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
+        layout.addWidget(label("Settings", "DialogTitle"))
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._general(download_dir, clipboard_enabled, sleep_enabled, seed), "General")
+        self.tabs.addTab(self._network(endpoint), "Network")
+        self.tabs.addTab(self._browser(pairing_token), "Browser")
+        self.tabs.addTab(self._diagnostics(diagnostics), "Diagnostics")
+        layout.addWidget(self.tabs, 1)
+        self.validation = label("", "ErrorLabel")
+        self.validation.setWordWrap(True)
+        self.validation.hide()
+        layout.addWidget(self.validation)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setObjectName("DialogPrimaryBtn")
+        buttons.accepted.connect(self._validate)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
-        grp_gen = QGroupBox("General & Power Management")
-        form = QFormLayout(grp_gen)
-        form.setSpacing(10)
+    @staticmethod
+    def _panel():
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(14, 16, 14, 12)
+        layout.setSpacing(12)
+        return panel, layout
 
-        row_dir = QHBoxLayout()
+    def _general(self, download_dir, clipboard_enabled, sleep_enabled, seed):
+        panel, layout = self._panel()
+        layout.addWidget(label("Default download folder"))
+        row = QHBoxLayout()
         self.dir_field = QLineEdit(str(download_dir))
-        row_dir.addWidget(self.dir_field, stretch=1)
-        btn_dir = QPushButton("Choose…")
-        btn_dir.clicked.connect(self._browse_dir)
-        row_dir.addWidget(btn_dir)
-        form.addRow("Default Folder:", row_dir)
-
-        self.chk_clipboard = QCheckBox("Monitor clipboard for magnet links & archive URLs")
+        self.dir_field.setAccessibleName("Default download folder")
+        choose = QPushButton("Choose…")
+        choose.clicked.connect(lambda: choose_folder(self, self.dir_field))
+        row.addWidget(self.dir_field, 1)
+        row.addWidget(choose)
+        layout.addLayout(row)
+        self.chk_clipboard = QCheckBox("Suggest downloads from the clipboard")
         self.chk_clipboard.setChecked(clipboard_enabled)
-        form.addRow("Clipboard:", self.chk_clipboard)
-
         self.chk_sleep = QCheckBox(get_sleep_label())
         self.chk_sleep.setChecked(sleep_enabled)
-        form.addRow("Sleep Guard:", self.chk_sleep)
+        self.chk_seed = QCheckBox("Seed completed torrents")
+        self.chk_seed.setChecked(seed)
+        for checkbox in (self.chk_clipboard, self.chk_sleep, self.chk_seed):
+            layout.addWidget(checkbox)
+        layout.addStretch()
+        handlers = QPushButton("Register magnet links and .torrent files")
+        handlers.clicked.connect(self._register_handlers)
+        layout.addWidget(handlers, 0, Qt.AlignmentFlag.AlignLeft)
+        return panel
 
-        row_mag = QHBoxLayout()
-        btn_magnet = QPushButton("Set as Default for Magnet & .torrent")
-        btn_magnet.clicked.connect(self._on_register_magnet)
-        row_mag.addWidget(btn_magnet)
-        self.lbl_magnet_status = QLabel("")
-        self.lbl_magnet_status.setStyleSheet(f"color: {COLOR_VERDIGRIS}; font-size: 11px;")
-        row_mag.addWidget(self.lbl_magnet_status, stretch=1)
-        form.addRow("Magnet Links:", row_mag)
-
-        layout.addWidget(grp_gen)
-
-        grp_ext = QGroupBox("Browser Companion Extension (Chrome / Edge / Brave / Arc)")
-        vbox_ext = QVBoxLayout(grp_ext)
-        ext_folder = get_resource_path("extension")
-        lbl_guide = QLabel(
-            "1. Open <code>chrome://extensions</code> (or <code>edge://extensions</code>).<br>"
-            "2. Enable <b>Developer mode</b> in the top-right.<br>"
-            "3. Click <b>Load unpacked</b> and select:<br>"
-            f"<code>{ext_folder}</code>"
+    def _network(self, endpoint):
+        panel, layout = self._panel()
+        self.chk_endpoint = QCheckBox("Use an independent HTTPS latency endpoint")
+        self.chk_endpoint.setChecked(bool(endpoint))
+        explanation = label(
+            "Smart Balance can time a TCP connection to an HTTPS server you choose. "
+            "The server can see your IP address. HyDownload measures connection time only.", "Muted"
         )
-        lbl_guide.setWordWrap(True)
-        lbl_guide.setStyleSheet(f"color: {COLOR_TEXT}; font-size: 12px;")
-        vbox_ext.addWidget(lbl_guide)
+        explanation.setWordWrap(True)
+        self.endpoint_field = QLineEdit(endpoint or "")
+        self.endpoint_field.setPlaceholderText("https://monitor.example.com")
+        self.endpoint_field.setAccessibleName("Independent HTTPS latency endpoint")
+        self.endpoint_field.setEnabled(self.chk_endpoint.isChecked())
+        self.chk_endpoint.toggled.connect(self.endpoint_field.setEnabled)
+        layout.addWidget(self.chk_endpoint)
+        layout.addWidget(explanation)
+        layout.addWidget(self.endpoint_field)
+        layout.addStretch()
+        return panel
 
-        btn_copy = QPushButton("Copy Extension Folder Path")
-        btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(str(ext_folder)))
-        vbox_ext.addWidget(btn_copy)
-
-        row_tok = QHBoxLayout()
-        tok_field = QLineEdit(pairing_token)
-        tok_field.setReadOnly(True)
-        tok_field.setEchoMode(QLineEdit.EchoMode.Password)
-        row_tok.addWidget(tok_field, stretch=1)
-        btn_copy_tok = QPushButton("Copy Pairing Token")
-        btn_copy_tok.clicked.connect(lambda: QApplication.clipboard().setText(pairing_token))
-        row_tok.addWidget(btn_copy_tok)
-        vbox_ext.addLayout(row_tok)
-
-        layout.addWidget(grp_ext)
-
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        layout.addWidget(btns)
-
-    def _browse_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "Select Default Download Folder", self.dir_field.text())
-        if d:
-            self.dir_field.setText(d)
-
-    def _on_register_magnet(self):
-        ok, msg = register_magnet_handler()
-        self.lbl_magnet_status.setStyleSheet(
-            f"color: {COLOR_VERDIGRIS if ok else COLOR_ERROR}; font-size: 11px;"
+    def _browser(self, token):
+        panel, layout = self._panel()
+        instructions = label(
+            "Open your browser’s extensions page, enable Developer mode, then choose Load unpacked. "
+            "Select the extension folder and paste the pairing token into the companion extension.", "Muted"
         )
-        self.lbl_magnet_status.setText("Registered ✓" if ok else "Failed")
-        from PyQt6.QtWidgets import QMessageBox
-        if ok:
-            QMessageBox.information(self, "Magnet Handler", msg)
-        else:
-            QMessageBox.warning(self, "Magnet Handler", msg)
+        instructions.setWordWrap(True)
+        layout.addWidget(instructions)
+        folder = QPushButton("Copy Extension Folder")
+        folder.clicked.connect(lambda: QApplication.clipboard().setText(str(get_resource_path("extension"))))
+        layout.addWidget(folder, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(label("Pairing token"))
+        self.token_field = QLineEdit(token)
+        self.token_field.setReadOnly(True)
+        self.token_field.setAccessibleName("Browser pairing token")
+        self.token_field.setEchoMode(QLineEdit.EchoMode.Password)
+        copy = QPushButton("Copy Token")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.token_field.text()))
+        rotate = QPushButton("Rotate Token…")
+        rotate.clicked.connect(self._confirm_rotation)
+        row = QHBoxLayout()
+        row.addWidget(self.token_field, 1)
+        row.addWidget(copy)
+        row.addWidget(rotate)
+        layout.addLayout(row)
+        layout.addStretch()
+        return panel
+
+    def _diagnostics(self, diagnostics):
+        panel, layout = self._panel()
+        self.diagnostics = QTextEdit()
+        self.diagnostics.setReadOnly(True)
+        self.diagnostics.setAccessibleName("Connection diagnostics")
+        self.diagnostics.setPlainText(diagnostics)
+        layout.addWidget(self.diagnostics)
+        copy = QPushButton("Copy Diagnostics")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.diagnostics.toPlainText()))
+        layout.addWidget(copy, 0, Qt.AlignmentFlag.AlignLeft)
+        return panel
+
+    def _confirm_rotation(self):
+        answer = QMessageBox.question(
+            self, "Rotate Pairing Token",
+            "This immediately disconnects paired extensions. Paste the new token into each extension to reconnect.",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.rotate_requested.emit()
+
+    @property
+    def endpoint(self):
+        return self.endpoint_field.text().strip() if self.chk_endpoint.isChecked() else ""
+
+    def _validate(self):
+        if self.chk_endpoint.isChecked():
+            try:
+                address = urlsplit(self.endpoint)
+                valid = (
+                    address.scheme == "https" and address.hostname and address.username is None
+                    and address.password is None and address.path in ("", "/")
+                    and not any(character.isspace() or character in "\\?#" for character in self.endpoint)
+                )
+                valid = valid and address.port != 0
+            except ValueError:
+                valid = False
+            if not valid:
+                self.validation.setText("Enter an HTTPS origin with a host, such as https://monitor.example.com.")
+                self.validation.show()
+                self.tabs.setCurrentIndex(1)
+                self.endpoint_field.setFocus()
+                return
+        self.accept()
+
+    def _register_handlers(self):
+        magnet_ok, magnet_message = register_magnet_handler()
+        torrent_ok, torrent_message = register_torrent_file_association()
+        show = QMessageBox.information if magnet_ok and torrent_ok else QMessageBox.warning
+        show(self, "Default Handlers", f"{magnet_message}\n{torrent_message}")
 
 
-# ════════════════════════════════════════════════════════════════════════
-#  Download Details Inspector Modal
-# ════════════════════════════════════════════════════════════════════════
+class FileSelectionDialog(QDialog):
+    """Choose torrent file indices while retaining the engine's current selection."""
 
-class DownloadDetailsDialog(QDialog):
-    """Detailed inspector for a download's statistics and file properties."""
-
-    def __init__(self, parent: QWidget, stats: DownloadStats, default_dir: Path):
+    def __init__(self, parent, filenames: list[str], selected: list[int]):
         super().__init__(parent)
-        self.setWindowTitle(f"Transfer Details — {stats.name}")
-        self.setMinimumWidth(540)
+        self.setWindowTitle("Select Torrent Files")
+        self.resize(550, 390)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(12)
+        layout.addWidget(label("Select Torrent Files", "DialogTitle"))
+        self.files = QListWidget()
+        self.files.setAccessibleName("Torrent files")
+        selected_set = set(selected)
+        for index, filename in enumerate(filenames, 1):
+            item = QListWidgetItem(filename)
+            item.setToolTip(filename)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if index in selected_set else Qt.CheckState.Unchecked)
+            self.files.addItem(item)
+        layout.addWidget(self.files, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        self.save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
+        self.save_button.setObjectName("DialogPrimaryBtn")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        select_all = buttons.addButton("Select All", QDialogButtonBox.ButtonRole.ActionRole)
+        select_all.clicked.connect(lambda: self._set_checked(Qt.CheckState.Checked))
+        clear_all = buttons.addButton("Clear All", QDialogButtonBox.ButtonRole.ActionRole)
+        clear_all.clicked.connect(lambda: self._set_checked(Qt.CheckState.Unchecked))
+        self.files.itemChanged.connect(self._update_save)
+        layout.addWidget(buttons)
+        self._update_save()
 
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        form.setSpacing(8)
+    def _set_checked(self, state):
+        self.files.blockSignals(True)
+        for index in range(self.files.count()):
+            self.files.item(index).setCheckState(state)
+        self.files.blockSignals(False)
+        self._update_save()
 
-        lbl_name = QLabel(stats.name)
-        lbl_name.setWordWrap(True)
-        lbl_name.setStyleSheet("font-weight: 600; font-size: 13px;")
-        form.addRow("File Name:", lbl_name)
+    def _update_save(self):
+        self.save_button.setEnabled(bool(self.selected_indices()))
 
-        status_color = COLOR_VERDIGRIS if stats.is_complete else (COLOR_ERROR if stats.is_error else COLOR_BLUE)
-        lbl_status = QLabel(stats.status.capitalize())
-        lbl_status.setStyleSheet(f"font-weight: 600; color: {status_color}; font-size: 13px;")
-        form.addRow("Status:", lbl_status)
-
-        size_str = (
-            f"{stats.completed_human} / {stats.total_human} ({stats.progress:.1f}%)"
-            if stats.total_bytes > 0 else "Fetching metadata..."
-        )
-        form.addRow("File Size:", QLabel(size_str))
-
-        dur_str = stats.duration_human if stats.duration_human != "—" else "In progress..."
-        form.addRow("Time Taken:", QLabel(dur_str))
-        form.addRow("Average Speed:", QLabel(stats.avg_speed_human if stats.avg_speed > 0 else "—"))
-        form.addRow("Peak Speed:", QLabel(stats.max_speed_human if stats.max_speed > 0 else "—"))
-        form.addRow("Current Speed:", QLabel(stats.download_speed_human if not stats.is_complete else "—"))
-
-        peer_info = (
-            f"{stats.num_peers} peers, {stats.num_seeders} seeders"
-            if (stats.num_peers > 0 or stats.num_seeders > 0)
-            else f"{stats.connections} active connection(s)"
-        )
-        form.addRow("Swarm / Conns:", QLabel(peer_info))
-
-        dest_path = stats.files[0] if stats.files else str(default_dir)
-        lbl_path = QLabel(dest_path)
-        lbl_path.setWordWrap(True)
-        lbl_path.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 11px;")
-        form.addRow("Destination:", lbl_path)
-
-        layout.addLayout(form)
-
-        btn_box = QHBoxLayout()
-        btn_reveal = QPushButton(get_reveal_label())
-        btn_reveal.clicked.connect(lambda: reveal_in_file_manager(dest_path))
-        btn_box.addWidget(btn_reveal)
-        btn_box.addStretch()
-
-        btn_close = QPushButton("Close")
-        btn_close.setObjectName("DialogPrimaryBtn")
-        btn_close.clicked.connect(self.accept)
-        btn_box.addWidget(btn_close)
-
-        layout.addSpacing(8)
-        layout.addLayout(btn_box)
+    def selected_indices(self):
+        return [
+            index + 1 for index in range(self.files.count())
+            if self.files.item(index).checkState() == Qt.CheckState.Checked
+        ]

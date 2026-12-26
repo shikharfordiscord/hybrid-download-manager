@@ -1,4 +1,4 @@
-﻿# build_windows.ps1 — Windows Packaging Script for hydownload managers
+﻿# build_windows.ps1 — Windows Packaging Script for HyDownload
 # ========================================================================
 # Equivalent of bundle_app.sh but for Windows 10/11.
 # Stages aria2c.exe and 7z.exe, then uses PyInstaller to build a
@@ -12,7 +12,7 @@
 #   powershell -ExecutionPolicy Bypass -File build_windows.ps1
 
 $ErrorActionPreference = "Stop"
-$AppName = "hydownload managers"
+$AppName = "HyDownload"
 
 Write-Host ""
 Write-Host "=====================================================" -ForegroundColor Cyan
@@ -80,8 +80,8 @@ if (-not $SevenZipPath) {
 }
 Write-Host "✓ 7z found: $SevenZipPath" -ForegroundColor Green
 
-# ── 3. Stage binaries (and any sibling DLLs) in build_bin/ ──────────────
-$BuildBin = "build_bin"
+# ── 3. Stage binaries (and any sibling DLLs) in build_bin_v4/ ──────────────
+$BuildBin = "build_bin_v4"
 if (Test-Path $BuildBin) { Remove-Item -Recurse -Force $BuildBin }
 New-Item -ItemType Directory -Path $BuildBin | Out-Null
 
@@ -100,7 +100,7 @@ Write-Host "✓ Binaries staged in $BuildBin\:" -ForegroundColor Green
 Get-ChildItem $BuildBin | ForEach-Object { Write-Host "   - $($_.Name) ($([math]::Round($_.Length / 1KB, 0)) KB)" }
 
 # ── 4. Clean previous build artefacts ───────────────────────────────────
-foreach ($d in @("dist", "build")) {
+foreach ($d in @("build\v4")) {
     if (Test-Path $d) { Remove-Item -Recurse -Force $d }
 }
 if (Test-Path "$AppName.spec") { Remove-Item -Force "$AppName.spec" }
@@ -109,13 +109,21 @@ if (Test-Path "$AppName.spec") { Remove-Item -Force "$AppName.spec" }
 Write-Host ""
 Write-Host "Running PyInstaller..." -ForegroundColor Cyan
 
+python packaging/make_icon.py $BuildBin
+if ($LASTEXITCODE -ne 0) { throw "Icon generation failed" }
 $PyInstallerArgs = @(
+    "--distpath=dist-v4",
+    "--workpath=build\v4",
+    "--icon=build_bin_v4\HyDownload.ico",
+    "--add-data=LICENSE;.",
+    "--add-data=THIRD_PARTY.md;.",
+    "--collect-all=aria2p",
     "--name=$AppName",
     "--windowed",           # No console window
     "--onedir",             # Folder output (faster startup than --onefile)
     "--noconfirm",
     # Bundle aria2c, 7z, and any sibling DLLs next to the exe under bin/
-    "--add-data=build_bin\*;bin",
+    "--add-data=build_bin_v4\*;bin",
     # Bundle the browser extension folder & QSS theme
     "--add-data=extension;extension",
     "--add-data=styles.qss;.",
@@ -124,7 +132,7 @@ $PyInstallerArgs = @(
     "--exclude-module=PyQt6.QtQuickWidgets",
     "--exclude-module=PyQt6.QtQml",
     "--exclude-module=PyQt6.QtQmlModels",
-    "main_ui.py"
+    "main.py"
 )
 
 python -m PyInstaller @PyInstallerArgs
@@ -135,7 +143,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # ── 6. Verify output ────────────────────────────────────────────────────
-$DistPath = "dist\$AppName"
+$DistPath = "dist-v4\$AppName"
 if (-not (Test-Path $DistPath)) {
     Write-Host "ERROR: Expected dist folder not found: $DistPath" -ForegroundColor Red
     exit 1
@@ -149,9 +157,14 @@ if (-not (Test-Path $ExePath)) {
 
 Write-Host ""
 Write-Host "=====================================================" -ForegroundColor Green
+$Tools = "$DistPath\_internal\bin"
+& "$Tools\aria2c.exe" --version
+if ($LASTEXITCODE -ne 0) { throw "Bundled aria2 failed" }
+& "$Tools\7z.exe" i
+if ($LASTEXITCODE -ne 0) { throw "Bundled 7-Zip failed" }
 Write-Host "  Build successful!" -ForegroundColor Green
 Write-Host "  Output: $DistPath\" -ForegroundColor Green
 Write-Host "=====================================================" -ForegroundColor Green
 Write-Host ""
 Write-Host "To create a release ZIP, run:" -ForegroundColor Yellow
-Write-Host "  Compress-Archive -Path `"dist\$AppName\*`" -DestinationPath `"dist\HyDownload-Manager-Windows.zip`"" -ForegroundColor Yellow
+Write-Host "  Compress-Archive -Path `"dist-v4\$AppName\*`" -DestinationPath `"dist-v4\HyDownload-Manager-Windows.zip`"" -ForegroundColor Yellow

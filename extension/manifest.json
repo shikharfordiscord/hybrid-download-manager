@@ -1,23 +1,27 @@
 {
   "manifest_version": 3,
-  "name": "hydownload managers Interceptor",
-  "version": "1.0.0",
-  "description": "Intercepts large file downloads and split multi-part archives, sending them directly to your local hydownload managers application.",
+  "name": "HyDownload",
+  "version": "4.0.0.3",
+  "description": "Send selected downloads to your paired HyDownload desktop app.",
   "permissions": [
     "downloads",
-    "storage",
-    "cookies"
+    "storage"
   ],
   "host_permissions": [
-    "http://127.0.0.1:6801/*",
-    "http://localhost:6801/*",
-    "<all_urls>"
+    "http://127.0.0.1/*"
+  ],
+  "optional_permissions": [
+    "cookies"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "hydownload managers"
-  }
+    "default_title": "HyDownload"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvdOmsfMajkxAnYmornhtfm2J1Z/tTJ3bORerrvc6tg+HcLrPUVBO5uRr4Jn/HqnqwYlfdHP4vbRKYEvC/NA9RmJac1Q/EpS9aJYIRQUTD6A2s+Edj61011i6WDMAWZv4U6Upwh52hc4HIZsGFk2pj870ABB9wGTm2Hfr4Y1H8rFlVXkXwBAcrkUA2iNp7yAY+ImWO2O0IFm/zIpY1PlPyOmBy6XN7jWHjKDBbNwexY6NWdT7CuZn/az5AO+F9mN/ZyDkq8UNmMiw8oESXOLUg/oobQjEDCUlpn/yv99kl1BHY4NNLSaudxxPRG6FNKDH4hKFJKBRy320+m58rlypiwIDAQAB"
 }

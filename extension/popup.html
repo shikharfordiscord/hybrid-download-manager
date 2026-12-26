@@ -1,146 +1,26 @@
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <title>hydownload managers</title>
-  <style>
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      margin: 0;
-      padding: 16px;
-      width: 290px;
-      background: #08090A;
-      color: #EDF7F6;
-    }
-    h3 {
-      margin: 0 0 12px 0;
-      font-size: 14px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-    .badge {
-      font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 12px;
-      font-weight: 600;
-    }
-    .badge.online {
-      background: #1B998B;
-      color: #EDF7F6;
-    }
-    .badge.offline {
-      background: #242728;
-      color: #9CA3AF;
-    }
-    .card {
-      margin: 10px 0;
-      padding: 10px 12px;
-      background: #121415;
-      border: 1px solid #242728;
-      border-radius: 8px;
-    }
-    .toggle-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-    .toggle-label {
-      font-weight: 500;
-      font-size: 13px;
-    }
-    .token-label {
-      display: block;
-      font-size: 11px;
-      color: #9CA3AF;
-      margin-bottom: 6px;
-    }
-    .token-row {
-      display: flex;
-      gap: 6px;
-    }
-    input[type="password"], input[type="text"] {
-      flex: 1;
-      background: #08090A;
-      color: #EDF7F6;
-      border: 1px solid #242728;
-      border-radius: 5px;
-      padding: 5px 8px;
-      font-size: 11px;
-    }
-    button {
-      background: #2660A4;
-      color: #EDF7F6;
-      border: none;
-      border-radius: 5px;
-      padding: 5px 10px;
-      font-size: 11px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .ext-list {
-      font-size: 11px;
-      color: #9CA3AF;
-      line-height: 1.5;
-    }
-    .footer {
-      margin-top: 10px;
-      text-align: center;
-      font-size: 11px;
-      color: #9CA3AF;
-    }
-    .switch {
-      position: relative;
-      display: inline-block;
-      width: 36px;
-      height: 20px;
-    }
-    .switch input { opacity: 0; width: 0; height: 0; }
-    .slider {
-      position: absolute; cursor: pointer;
-      top: 0; left: 0; right: 0; bottom: 0;
-      background-color: #242728; transition: .2s; border-radius: 20px;
-    }
-    .slider:before {
-      position: absolute; content: "";
-      height: 14px; width: 14px; left: 3px; bottom: 3px;
-      background-color: #EDF7F6; transition: .2s; border-radius: 50%;
-    }
-    input:checked + .slider { background-color: #2660A4; }
-    input:checked + .slider:before { transform: translateX(16px); }
-  </style>
-</head>
-<body>
-  <h3>
-    hydownload managers
-    <span id="status-badge" class="badge offline">Checking...</span>
-  </h3>
-
-  <div class="card toggle-row">
-    <span class="toggle-label">Browser Interception</span>
-    <label class="switch">
-      <input type="checkbox" id="toggle-enabled" checked>
-      <span class="slider"></span>
-    </label>
-  </div>
-
-  <div class="card">
-    <span class="token-label">Pairing Token (from App Settings):</span>
-    <div class="token-row">
-      <input type="password" id="pairing-token" placeholder="Paste pairing token...">
-      <button id="save-token">Save</button>
-    </div>
-  </div>
-
-  <div class="card ext-list">
-    <strong>Intercepted extensions (≥10 MB):</strong><br>
-    .zip, .rar, .7z, .iso, .dmg, .pkg, .exe, .part*.rar, .001+
-  </div>
-
-  <div class="footer">
-    Port: 127.0.0.1:6801
-  </div>
-
-  <script src="popup.js"></script>
-</body>
-</html>
+<!doctype html>
+<html lang="en"><head><meta charset="UTF-8"><title>HyDownload</title>
+<style>
+:root { color-scheme:dark; font:13px system-ui; background:#0d0e11; color:#f1f3f5 }
+body { width:310px; margin:18px } header { display:flex; align-items:center; justify-content:space-between }
+strong { font-size:17px } #status { color:#35b889 } label { display:block; margin:15px 0 6px }
+input:not([type=checkbox]),button { box-sizing:border-box; width:100%; border-radius:8px; border:1px solid #272a32; padding:9px; background:#181a20; color:inherit }
+button { margin-top:16px; font-weight:600; cursor:pointer; background:#355fcd }
+p { font-size:12px; color:#a3aabd; line-height:1.45 } input {accent-color:#5b8cff}
+</style></head><body>
+<header><strong>HyDownload</strong><span id="status" role="status">Checking…</span></header>
+<form>
+<label><input type="checkbox" id="enabled"> Send downloads to desktop</label>
+<label for="token">Pairing token from desktop settings</label>
+<input type="password" id="token" autocomplete="off">
+<label for="size">Minimum size in MB</label>
+<input type="number" id="size" min="0" max="1000000">
+<p>Split volumes and files of unknown size skip the size check.</p>
+<label for="excluded">Always download in the browser</label>
+<input id="excluded" placeholder="example.org, files.example.com">
+<label for="authorized">Share login cookies for these HTTPS hosts</label>
+<input id="authorized" placeholder="Leave blank to keep cookies private">
+<p>Only add trusted hosts. HyDownload receives matching cookies for each permitted download. These transfers require a fresh login after restart.</p>
+<button>Save preferences</button>
+</form>
+<script src="pairing.js"></script><script src="popup.js"></script></body></html>

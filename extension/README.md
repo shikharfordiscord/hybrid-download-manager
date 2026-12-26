@@ -1,30 +1,12 @@
-# hydownload managers — Browser Extension
+# HyDownload browser companion
 
-This extension integrates your browser (Chrome, Brave, Arc, Edge) with your local **hydownload managers** application, intercepting large file downloads (.zip, .rar, .7z, .iso, .dmg, multi-part archives) and sending them to aria2 with 16-connection speeds.
+1. If upgrading from an older unpacked version, remove its old registration first. The new extension uses a fixed ID. Open the desktop app and copy its pairing token from Settings.
+2. In a Chromium browser, open the extension manager, enable developer mode and choose **Load unpacked**.
+3. Select the extension directory containing manifest.json. In the macOS bundle, use Contents/Resources/extension. In a Windows build, use _internal/extension.
+4. Open the extension popup, paste the token, select **Save preferences** and confirm **Paired**. Rotate the token in the app and pair again if it was exposed.
 
----
+The extension checks the desktop app on 127.0.0.1 port 6801 before handing over matching downloads. It asks the browser to cancel only after the desktop app has accepted the job. Acceptance means queued. The remote server can still reject a later request.
 
-## 🚀 How to Install (Takes 30 Seconds)
+The default threshold is 10 MB. Split volumes and files of unknown size bypass the threshold. Exclusions use exact hostnames. Private browser windows and downloads initiated by other extensions are skipped.
 
-1. Open your browser's extension settings:
-   - **Chrome**: `chrome://extensions`
-   - **Brave**: `brave://extensions`
-   - **Arc**: `arc://extensions`
-   - **Edge**: `edge://extensions`
-2. Turn **ON** the **"Developer mode"** toggle in the top-right corner.
-3. Click the **"Load unpacked"** button in the top-left.
-4. Select the extension directory:
-   - When running from `/Applications/hydownload managers.app`:
-     `/Applications/hydownload managers.app/Contents/Resources/extension`
-   - Or when developing from source:
-     `<path-to-project>/extension` (or the `extension` folder inside this repository)
-5. Done! The extension icon will appear in your browser toolbar. When hydownload managers is running, clicking the icon will show **Connected**.
-
----
-
-## How It Works
-
-- Whenever you click a download link for a `.rar`, `.zip`, `.iso`, `.dmg`, or multi-part archive, the extension cancels the slow single-stream browser download.
-- It grabs your session cookies and authentication headers.
-- It automatically POSTs the download URL to `http://127.0.0.1:6801/add`.
-- hydownload managers captures it and downloads with 16 parallel chunks!
+Cookie sharing is off by default. If an HTTPS download needs a login, optionally add the exact final host in the popup and grant the browser's permission request. Only allow sites you trust. HyDownload receives matching cookies and blocks redirects to a different origin on credentialed requests. Removing a host revokes the extension's granted access for that host. Keep downloads that require other authentication mechanisms in the browser.

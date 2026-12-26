@@ -14,6 +14,7 @@ Features:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import os
@@ -22,12 +23,16 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import unquote, urlparse
+
+from hydownload.archives.volumes import marker
+from hydownload.guard import filename as safe_filename
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +56,19 @@ RE_PART_PATTERNS = [
 ]
 
 NON_ARCHIVE_EXTS = {
-    "mkv", "mp4", "avi", "mov", "webm",
-    "mp3", "flac", "wav",
-    "pdf", "epub",
-    "jpg", "jpeg", "png",
+    "mkv",
+    "mp4",
+    "avi",
+    "mov",
+    "webm",
+    "mp3",
+    "flac",
+    "wav",
+    "pdf",
+    "epub",
+    "jpg",
+    "jpeg",
+    "png",
 }
 
 
@@ -74,12 +88,15 @@ def _archive_family(filename: str, ext: str) -> str:
 
 def extract_filename_from_url(url: str) -> str:
     """Extract and unquote filename from URL or file path."""
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return ""
     path = parsed.path if parsed.scheme else url
     filename = Path(unquote(path)).name
     # Strip URL parameters if present in raw string
     filename = filename.split("?")[0].split("#")[0]
-    return filename
+    return safe_filename(filename) if filename else ""
 
 
 def parse_multipart_name(filename: str) -> tuple[str, int, str]:
@@ -96,7 +113,7 @@ def parse_multipart_name(filename: str) -> tuple[str, int, str]:
         if m:
             base = m.group("base").rstrip("._-")
             num_str = m.groupdict().get("num")
-            part_num = int(num_str) if num_str else 1
+            part_num = int(num_str) if num_str and len(num_str) <= 5 else (10000 if num_str else 1)
             ext = m.groupdict().get("ext") or Path(filename).suffix.lstrip(".")
             return base, part_num, ext
 
@@ -108,13 +125,14 @@ def parse_multipart_name(filename: str) -> tuple[str, int, str]:
 #  Data Models
 # ════════════════════════════════════════════════════════════════════════
 
+
 class RepackStatus(Enum):
-    QUEUED       = auto()
-    DOWNLOADING  = auto()
-    VERIFYING    = auto()
-    EXTRACTING   = auto()
-    COMPLETED    = auto()
-    ERROR        = auto()
+    QUEUED = auto()
+    DOWNLOADING = auto()
+    VERIFYING = auto()
+    EXTRACTING = auto()
+    COMPLETED = auto()
+    ERROR = auto()
 
 
 @dataclass
@@ -140,11 +158,14 @@ class RepackGroup:
     status_message: str = "Queued"
     auto_extract: bool = True
     auto_verify: bool = True
-    sequential: bool = True       # Download 1 part at a time to avoid throttling
+    sequential: bool = True  # Download 1 part at a time to avoid throttling
     current_part_index: int = 0
     total_bytes: int = 0
     completed_bytes: int = 0
     extraction_progress: float = 0.0
+    verified_parts: int = 0
+    paused: bool = False
+    parallelism: int = 2
 
     @property
     def total_parts(self) -> int:
@@ -165,6 +186,7 @@ class RepackGroup:
 #  Repack Manager Engine
 # ════════════════════════════════════════════════════════════════════════
 
+
 class RepackManager:
     """Orchestrates multi-part link clustering, sequential queuing, and auto-extraction."""
 
@@ -173,12 +195,16 @@ class RepackManager:
         self.default_dir = Path(default_dir).expanduser().resolve()
         self.groups: dict[str, RepackGroup] = {}
         self._seven_zip_bin = self._find_7z()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._cancel = {}
+        self._workers = {}
+        self._processing = threading.Semaphore(1)
 
     @staticmethod
     def _find_7z() -> Optional[str]:
         """Locate 7z / 7zz on the current platform, including inside app bundles."""
         import sys
+
         is_win = sys.platform == "win32"
 
         # 1. PyInstaller frozen environment (_MEIPASS — works on macOS and Windows)
@@ -251,19 +277,21 @@ class RepackManager:
 
             filename = extract_filename_from_url(clean_line)
             if not filename:
-                continue
+                filename = "download"
 
             base, part_num, ext = parse_multipart_name(filename)
             clean_base = re.sub(r"[._-]+", " ", base).strip().title()
             family = _archive_family(filename, ext)
 
             key = (clean_base, family)
-            grouped.setdefault(key, []).append({
-                "url": clean_line,
-                "filename": filename,
-                "part": part_num,
-                "ext": ext,
-            })
+            grouped.setdefault(key, []).append(
+                {
+                    "url": clean_line,
+                    "filename": filename,
+                    "part": part_num,
+                    "ext": ext,
+                }
+            )
             families_by_base.setdefault(clean_base, set()).add(family)
 
         clusters: dict[str, list[dict]] = {}
@@ -274,7 +302,15 @@ class RepackManager:
                 if len(families_by_base.get(clean_base, ())) > 1
                 else clean_base
             )
-            clusters[out_key] = items
+            if not any(marker(i["filename"]) for i in items):
+                for idx, item in enumerate(items):
+                    key = out_key
+                    while key in clusters:
+                        idx += 1
+                        key = f"{out_key} ({idx})"
+                    clusters[key] = [item]
+            else:
+                clusters[out_key] = items
 
         return clusters
 
@@ -289,21 +325,24 @@ class RepackManager:
         sequential: bool = True,
     ) -> RepackGroup:
         """Create and register a new RepackGroup."""
-        dest = Path(download_dir or self.default_dir / title).expanduser().resolve()
+        from hydownload.archives.volumes import safe_destination
+        dest = Path(download_dir).expanduser().resolve() if download_dir else safe_destination(self.default_dir, title)
+        if any(safe_filename(item["filename"]) != item["filename"] for item in link_items):
+            raise ValueError("Unsafe archive volume")
         dest.mkdir(parents=True, exist_ok=True)
 
-        ext_dest = Path(extract_dir or dest / "_extracted").expanduser().resolve() if auto_extract else None
+        ext_dest = (
+            (Path(extract_dir).expanduser().resolve() if extract_dir else dest / "_extracted")
+            if auto_extract
+            else None
+        )
 
         group_id = hashlib.md5(
             f"{title}_{len(link_items)}_{dest}_{secrets.token_hex(4)}".encode()
         ).hexdigest()[:10]
 
         parts = [
-            RepackPart(
-                url=item["url"],
-                filename=item["filename"],
-                part_num=item["part"]
-            )
+            RepackPart(url=item["url"], filename=item["filename"], part_num=item["part"])
             for item in sorted(link_items, key=lambda x: x["part"])
         ]
 
@@ -328,35 +367,39 @@ class RepackManager:
     def get_groups_snapshot(self) -> list[RepackGroup]:
         """Thread-safe snapshot of all repack groups for UI rendering."""
         with self._lock:
-            return list(self.groups.values())
+            return copy.deepcopy(list(self.groups.values()))
 
     def to_serializable(self) -> list[dict]:
         """Serialize repack groups for session persistence across restarts."""
         with self._lock:
             out = []
             for grp in self.groups.values():
-                out.append({
-                    "group_id": grp.group_id,
-                    "title": grp.title,
-                    "download_dir": str(grp.download_dir),
-                    "extract_dir": str(grp.extract_dir) if grp.extract_dir else None,
-                    "status": grp.status.name,
-                    "status_message": grp.status_message,
-                    "auto_extract": grp.auto_extract,
-                    "auto_verify": grp.auto_verify,
-                    "sequential": grp.sequential,
-                    "parts": [
-                        {
-                            "url": p.url,
-                            "filename": p.filename,
-                            "part_num": p.part_num,
-                            "gid": p.gid,
-                            "completed": p.completed,
-                            "file_path": str(p.file_path) if p.file_path else None,
-                        }
-                        for p in grp.parts
-                    ],
-                })
+                out.append(
+                    {
+                        "group_id": grp.group_id,
+                        "title": grp.title,
+                        "download_dir": str(grp.download_dir),
+                        "extract_dir": str(grp.extract_dir) if grp.extract_dir else None,
+                        "status": grp.status.name,
+                        "status_message": grp.status_message,
+                        "auto_extract": grp.auto_extract,
+                        "auto_verify": grp.auto_verify,
+                        "sequential": grp.sequential,
+                        "paused": grp.paused,
+                        "verified_parts": grp.verified_parts,
+                        "parts": [
+                            {
+                                "url": p.url,
+                                "filename": p.filename,
+                                "part_num": p.part_num,
+                                "gid": p.gid,
+                                "completed": p.completed,
+                                "file_path": str(p.file_path) if p.file_path else None,
+                            }
+                            for p in grp.parts
+                        ],
+                    }
+                )
             return out
 
     def load_serialized(self, items: list[dict]) -> None:
@@ -376,7 +419,11 @@ class RepackManager:
                         for p in item.get("parts", [])
                     ]
                     status_name = item.get("status", "QUEUED")
-                    status = RepackStatus[status_name] if status_name in RepackStatus.__members__ else RepackStatus.QUEUED
+                    status = (
+                        RepackStatus[status_name]
+                        if status_name in RepackStatus.__members__
+                        else RepackStatus.QUEUED
+                    )
                     # If app closed mid-verify/extract, allow re-checking on next poll
                     if status in (RepackStatus.VERIFYING, RepackStatus.EXTRACTING):
                         status = RepackStatus.DOWNLOADING
@@ -391,6 +438,8 @@ class RepackManager:
                         auto_extract=bool(item.get("auto_extract", True)),
                         auto_verify=bool(item.get("auto_verify", True)),
                         sequential=bool(item.get("sequential", True)),
+                        paused=bool(item.get("paused", False)),
+                        verified_parts=int(item.get("verified_parts", 0)),
                     )
                     self.groups[grp.group_id] = grp
                 except Exception as e:
@@ -404,7 +453,7 @@ class RepackManager:
         stats_by_gid = {s.gid: s for s in all_stats}
         stats_by_path: dict[str, object] = {}
         for s in all_stats:
-            for f in (s.files or []):
+            for f in s.files or []:
                 try:
                     stats_by_path[str(Path(f).resolve())] = s
                 except Exception:
@@ -414,7 +463,12 @@ class RepackManager:
             for group in self.groups.values():
                 for part in group.parts:
                     if part.completed:
-                        continue
+                        actual = part.file_path or group.download_dir / part.filename
+                        if group.status == RepackStatus.DOWNLOADING and not actual.is_file():
+                            part.completed = False
+                            part.gid = None
+                        else:
+                            continue
 
                     if part.gid and part.gid in stats_by_gid:
                         st = stats_by_gid[part.gid]
@@ -427,7 +481,9 @@ class RepackManager:
 
                     matched = None
                     matched_cand = None
-                    candidates = [p for p in (part.file_path, group.download_dir / part.filename) if p is not None]
+                    candidates = [
+                        p for p in (part.file_path, group.download_dir / part.filename) if p is not None
+                    ]
                     for cand in candidates:
                         try:
                             resolved_key = str(cand.resolve())
@@ -447,101 +503,100 @@ class RepackManager:
                         part.gid = None
 
                 if group.status == RepackStatus.DOWNLOADING:
-                    if group.completed_parts == group.total_parts and group.total_parts > 0:
-                        self._on_all_parts_downloaded(group)
-                    elif group.sequential:
-                        if not any((not p.completed and p.gid is not None) for p in group.parts):
-                            self._queue_next_part(group)
-                    else:
-                        for part in group.parts:
-                            if not part.completed and part.gid is None:
-                                self._dispatch_part(group, part)
+                    self._fill(group)
 
-    # ── Queue Execution ────────────────────────────────────────────────
-
-    def start_group(self, group_id: str) -> None:
-        """Begin downloading the repack group."""
+    def start_group(self, group_id):
         with self._lock:
-            group = self.groups.get(group_id)
-            if not group or not group.parts:
+            group = self.groups[group_id]
+            if group.status in {RepackStatus.EXTRACTING, RepackStatus.VERIFYING}:
                 return
-
+            group.paused = False
             group.status = RepackStatus.DOWNLOADING
-            group.status_message = "Starting downloads..."
+            self._fill(group)
 
-            if group.sequential:
-                self._queue_next_part(group)
-            else:
-                for part in group.parts:
-                    self._dispatch_part(group, part)
-
-    def _queue_next_part(self, group: RepackGroup) -> None:
-        """Queue the next uncompleted part in sequential mode (caller holds _lock)."""
-        for part in group.parts:
-            if not part.completed and part.gid is None:
-                self._dispatch_part(group, part)
-                group.status_message = f"Downloading Part {part.part_num} of {group.total_parts}"
+    def _fill(self, group):
+        if group.paused:
+            return
+        pending = [p for p in group.parts if not p.completed]
+        if not pending:
+            if group.parts:
+                self._on_all_parts_downloaded(group)
+            return
+        slots = (1 if group.sequential else group.parallelism) - sum(bool(p.gid) for p in pending)
+        for part in pending:
+            if slots <= 0:
+                break
+            if part.gid:
+                continue
+            if not part.url:
+                group.status = RepackStatus.ERROR
+                group.status_message = f"Part {part.part_num} needs a fresh link"
+                return
+            try:
+                part.gid = self.ctrl.add(part.url, download_dir=group.download_dir).gid
+                slots -= 1
+                group.status_message = f"Downloading part {part.part_num} of {group.total_parts}"
+            except Exception:
+                group.status = RepackStatus.ERROR
+                group.status_message = f"Could not queue part {part.part_num}"
                 return
 
-        self._on_all_parts_downloaded(group)
-
-    def _dispatch_part(self, group: RepackGroup, part: RepackPart) -> None:
-        """Submit a single part to aria2."""
-        try:
-            dl = self.ctrl.add(part.url, download_dir=group.download_dir)
-            part.gid = dl.gid
-            logger.info("Dispatched part %d for group '%s' (GID: %s)", part.part_num, group.title, dl.gid)
-        except Exception as e:
-            logger.error("Failed to queue part %d: %s", part.part_num, e)
-            group.status = RepackStatus.ERROR
-            group.status_message = f"Part {part.part_num} error: {e}"
-
-    # ── Status Sync Callback (Called during UI poll loop) ───────────────
-
-    def update_status(self) -> None:
-        """Polls active groups and checks for part completions."""
+    def update_status(self, snapshots=None, parallelism=2):
+        """Reuse the engine poll. The fallback is for direct controller clients."""
         with self._lock:
-            for group in list(self.groups.values()):
-                if group.status != RepackStatus.DOWNLOADING:
+            for group in self.groups.values():
+                if group.status != RepackStatus.DOWNLOADING or group.paused:
                     continue
-
-                all_done = True
-
+                group.parallelism = max(1, min(4, parallelism))
                 for part in group.parts:
-                    if part.completed:
+                    if part.completed or not part.gid:
                         continue
+                    st = snapshots.get(part.gid) if snapshots is not None else self.ctrl.get_stats(part.gid)
+                    if st is None:
+                        continue
+                    if st.is_error or getattr(st, "status", "") == "removed":
+                        group.status = RepackStatus.ERROR
+                        group.status_message = f"Part {part.part_num} failed"
+                        break
+                    if st.is_complete:
+                        part.completed = True
+                        part.file_path = Path(st.files[0]) if st.files else group.download_dir / part.filename
+                if group.status == RepackStatus.DOWNLOADING:
+                    self._fill(group)
 
-                    if part.gid:
-                        try:
-                            stats = self.ctrl.get_stats(part.gid)
-                            if stats.is_complete:
-                                part.completed = True
-                                # Use the actual path aria2 saved to (handles Content-Disposition / redirects)
-                                part.file_path = (
-                                    Path(stats.files[0]) if stats.files else (group.download_dir / part.filename)
-                                )
-                                logger.info("Part %d completed: %s", part.part_num, part.file_path.name)
-                                if group.sequential:
-                                    self._queue_next_part(group)
-                                    all_done = False  # _queue_next_part already handles completion if no parts remain
-                                    break
-                            elif stats.is_error:
-                                group.status = RepackStatus.ERROR
-                                group.status_message = f"Part {part.part_num} failed: {stats.error_message}"
-                                return
-                            else:
-                                all_done = False
-                        except Exception as e:
-                            if "not found" in str(e).lower():
-                                part.gid = None
-                            all_done = False
-                    else:
-                        all_done = False
+    def cancel_processing(self, gid):
+        with self._lock:
+            if gid in self._cancel:
+                self._cancel[gid].set()
 
-                if all_done and group.completed_parts == group.total_parts:
-                    self._on_all_parts_downloaded(group)
+    def stop(self):
+        with self._lock:
+            for flag in self._cancel.values():
+                flag.set()
+            workers = list(self._workers.values())
+        for worker in workers:
+            worker.join(3)
 
-    # ── Post-Download Pipeline (Checksums & Extraction) ────────────────
+    def force_extract(self, gid):
+        with self._lock:
+            g = self.groups[gid]
+            if not g.total_parts or g.completed_parts != g.total_parts:
+                raise ValueError("Wait for all parts to finish.")
+            if gid in self._workers:
+                return
+            g.auto_extract = True
+            g.status = RepackStatus.DOWNLOADING
+            self._on_all_parts_downloaded(g)
+
+    def _run_processing(self, group):
+        try:
+            with self._processing:
+                if not self._cancel[group.group_id].is_set():
+                    self._post_process_worker(group)
+        finally:
+            with self._lock:
+                self._cancel.pop(group.group_id, None)
+                self._workers.pop(group.group_id, None)
 
     def _on_all_parts_downloaded(self, group: RepackGroup) -> None:
         """Fired when 100% of parts in a group are downloaded (caller holds _lock)."""
@@ -552,7 +607,9 @@ class RepackManager:
         group.status_message = "Preparing post-processing..."
         logger.info("Group '%s' finished all %d downloads", group.title, group.total_parts)
 
-        thread = threading.Thread(target=self._post_process_worker, args=(group,), daemon=True)
+        self._cancel[group.group_id] = threading.Event()
+        thread = threading.Thread(target=self._run_processing, args=(group,), daemon=True)
+        self._workers[group.group_id] = thread
         thread.start()
 
     def _post_process_worker(self, group: RepackGroup) -> None:
@@ -583,7 +640,14 @@ class RepackManager:
                     group.status_message = (
                         "Completed (checksum verified)" if verified else "Completed (not verified)"
                     )
-            logger.info("Group '%s' finished: %s", group.title, group.status_message)
+                if not verified and group.auto_verify and group.verified_parts:
+                    group.status_message = (
+                        "Extracted" if extracted else "Completed"
+                    ) + f" (partially verified {group.verified_parts}/{group.total_parts})"
+        except InterruptedError:
+            with self._lock:
+                group.status = RepackStatus.DOWNLOADING
+                group.status_message = "Processing interrupted"
 
         except Exception as e:
             logger.error("Post-processing failed for '%s': %s", group.title, e, exc_info=True)
@@ -596,48 +660,46 @@ class RepackManager:
         Looks for .sha256 or .md5 files in download_dir and verifies parts.
         Returns True if at least one checksum file was found and verified, False otherwise.
         """
-        checksum_files = list(group.download_dir.glob("*.sha256")) + list(group.download_dir.glob("*.md5"))
-        if not checksum_files:
-            logger.info("No checksum file found in %s; skipping verification.", group.download_dir)
-            return False
-
-        verified_any = False
-        for cfile in checksum_files:
-            is_sha = cfile.suffix.lower() == ".sha256"
-            hasher_factory = hashlib.sha256 if is_sha else hashlib.md5
-            logger.info("Verifying against %s ...", cfile.name)
-
-            with open(cfile, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#"):
+        targets = {}
+        group.verified_parts = 0
+        root = group.download_dir.resolve()
+        for part in group.parts:
+            target = part.file_path or root / part.filename
+            if not target.is_file() or target.is_symlink() or target.resolve().parent != root:
+                raise FileNotFoundError(f"Missing or unsafe part {part.filename}")
+            targets[target.name] = target
+        verified = set()
+        for manifest in [*root.glob("*.sha256"), *root.glob("*.md5")]:
+            if manifest.is_symlink() or not manifest.is_file():
+                continue
+            factory = hashlib.sha256 if manifest.suffix.lower() == ".sha256" else hashlib.md5
+            with manifest.open(encoding="utf-8-sig", errors="replace") as stream:
+                for line in stream:
+                    cols = line.strip().split(maxsplit=1)
+                    if len(cols) != 2 or line.lstrip().startswith("#"):
                         continue
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        expected_hash = parts[0].strip().lower()
-                        target_fname = Path(parts[-1].strip().lstrip("*")).name
-                        target_file = group.download_dir / target_fname
-
-                        if target_file.is_file():
-                            with self._lock:
-                                group.status_message = f"Verifying {target_fname}..."
-                            computed = self._compute_hash(target_file, hasher_factory)
-                            if computed.lower() != expected_hash:
-                                raise ValueError(
-                                    f"Checksum mismatch for {target_fname}!\n"
-                                    f"Expected: {expected_hash}\nGot: {computed}"
-                                )
-                            verified_any = True
-                            logger.info("✓ %s verified successfully", target_fname)
-
-        return verified_any
+                    name = cols[1].lstrip("*").removeprefix("./")
+                    if name not in targets:
+                        continue
+                    with self._lock:
+                        group.status_message = f"Verifying {name}…"
+                    if (
+                        self._compute_hash(targets[name], factory, self._cancel.get(group.group_id))
+                        != cols[0].lower()
+                    ):
+                        raise ValueError(f"Checksum mismatch for {name}")
+                    verified.add(name)
+                    group.verified_parts = len(verified)
+        return bool(verified) and len(verified) == len(group.parts)
 
     @staticmethod
-    def _compute_hash(path: Path, hasher_factory: Callable) -> str:
+    def _compute_hash(path: Path, hasher_factory: Callable, cancel=None) -> str:
         """Compute file hash in 1MB chunks."""
         h = hasher_factory()
         with open(path, "rb") as f:
             while chunk := f.read(1024 * 1024):
+                if cancel and cancel.is_set():
+                    raise InterruptedError
                 h.update(chunk)
         return h.hexdigest()
 
@@ -648,9 +710,7 @@ class RepackManager:
                 hint = "choco install 7zip  (or install from https://www.7-zip.org/)"
             else:
                 hint = "brew install sevenzip"
-            raise RuntimeError(
-                f"7z/7zz not found! Install with: {hint}"
-            )
+            raise RuntimeError(f"7z/7zz not found! Install with: {hint}")
 
         # Find the starting file (part1, part01, or first .rar/.7z/.001)
         first_file = self._find_first_part(group)
@@ -658,35 +718,81 @@ class RepackManager:
             raise FileNotFoundError(f"Could not locate initial archive part in {group.download_dir}")
 
         out_dir = group.extract_dir or (group.download_dir / "_extracted")
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if out_dir.resolve().parent != group.download_dir.resolve():
+            raise ValueError("Invalid extraction destination")
+        if out_dir.exists() or out_dir.is_symlink():
+            raise FileExistsError("Extraction destination exists. Move it before extracting again.")
+        if "7z" not in Path(self._seven_zip_bin).name:
+            raise RuntimeError("Install 7-Zip for safe extraction")
+        for part in group.parts:
+            path = part.file_path or group.download_dir / part.filename
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or path.resolve().parent != group.download_dir.resolve()
+            ):
+                raise FileNotFoundError("Missing or unsafe archive volume")
+        cancel = self._cancel.get(group.group_id, threading.Event())
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
-        logger.info("Extracting %s -> %s using %s", first_file.name, out_dir, self._seven_zip_bin)
-        with self._lock:
-            group.status_message = f"Extracting {first_file.name}..."
+        def run(args):
+            with tempfile.TemporaryFile() as output:
+                with subprocess.Popen(
+                    [self._seven_zip_bin, *args],
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    creationflags=flags,
+                ) as proc:
+                    while proc.poll() is None:
+                        if cancel.wait(0.1):
+                            proc.kill()
+                            raise InterruptedError
+                        if output.tell() > 32 * 1024 * 1024:
+                            proc.kill()
+                            raise RuntimeError("Archive listing too large")
+                    if proc.returncode:
+                        raise RuntimeError("7-Zip failed. Check the volumes and any password requirements.")
+                output.seek(0)
+                content = output.read(32 * 1024 * 1024 + 1)
+                if len(content) > 32 * 1024 * 1024:
+                    raise RuntimeError("Archive listing too large")
+                return content.decode("utf8", "replace")
 
-        # Run 7z extraction: x = extract with full paths, -y = assume yes on all queries, -o = out dir
-        if "7z" in Path(self._seven_zip_bin).name:
-            cmd = [self._seven_zip_bin, "x", "-y", f"-o{out_dir}", str(first_file)]
-        else: # unar
-            cmd = [self._seven_zip_bin, "-o", str(out_dir), "-f", str(first_file)]
-
-        popen_kwargs: dict = {
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-        }
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-        stdout, stderr = proc.communicate()
-
-        if proc.returncode != 0:
-            raise RuntimeError(f"Extraction failed with exit code {proc.returncode}:\n{stderr or stdout}")
-
-        logger.info("Extraction complete for %s", group.title)
-        with self._lock:
-            group.extraction_progress = 100.0
+        listing = run(["l", "-slt", "-ba", "-sccUTF-8", "--", str(first_file)])
+        total = 0
+        for line in listing.splitlines():
+            key, _, value = line.partition(" = ")
+            if key == "Size" and value.isdigit():
+                total += int(value)
+            if key == "Path" and (
+                any(safe_filename(part) != part for part in value.replace(chr(92), "/").rstrip("/").split("/"))
+                or
+                value.startswith(("/", chr(92)))
+                or ":" in value
+                or ".." in value.replace(chr(92), "/").split("/")
+            ):
+                raise ValueError("Unsafe archive member")
+            if (key in ("Symbolic Link", "Hard Link") and value) or (
+                key == "Attributes" and any(v.startswith("l") for v in value.split())
+            ):
+                raise ValueError("Archive links are unsupported")
+        if total > shutil.disk_usage(out_dir.parent).free:
+            raise OSError("Insufficient free space to extract archive")
+        with tempfile.TemporaryDirectory(dir=out_dir.parent, prefix=".hy-") as stage:
+            contents = Path(stage) / "files"
+            group.status_message = f"Extracting {first_file.name}…"
+            run(["x", "-aos", "-bso0", "-bsp0", f"-o{contents}", "--", str(first_file)])
+            if cancel.is_set():
+                raise InterruptedError
+            if any(p.is_symlink() for p in contents.rglob("*")):
+                raise ValueError("Archive links are unsupported")
+            if out_dir.exists():
+                raise FileExistsError("Destination exists")
+            contents.rename(out_dir)
+        group.extract_dir = out_dir
+        group.extraction_progress = 100
 
     @staticmethod
     def _find_first_part(group: RepackGroup) -> Optional[Path]:
@@ -697,7 +803,7 @@ class RepackManager:
         ]
         files = [f for f in files if f.is_file()]
         if not files:
-            files = list(group.download_dir.glob("*"))
+            return None
 
         # 1. Explicit .part01.rar / .part1.rar / .001
         for f in files:

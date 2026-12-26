@@ -3,9 +3,9 @@ browser_interceptor.py — Authenticated Local HTTP Listener for Browser Extensi
 ===============================================================================
 Provides a hardened local HTTP daemon (127.0.0.1:6801) that:
   1. Validates Host (127.0.0.1 / localhost) and Origin (browser extensions only; no '*' CORS).
-  2. Requires a pairing token (X-HyDownload-Token) verified in constant time.
-  3. Accepts only http://, https://, and magnet: URIs (plus .torrent paths from CLI with token).
-  4. Waits for synchronous acceptance from the Qt main thread before returning 200 OK.
+  2. Requires a per-session token (X-HyDownload-Token) verified in constant time.
+  3. Accepts only http://, https://, and magnet: URIs.
+  4. Waits for synchronous acceptance from the queue worker before returning 200 OK.
 """
 
 from __future__ import annotations
@@ -13,26 +13,28 @@ from __future__ import annotations
 import hmac
 import json
 import logging
-import os
 import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlparse
+
+from app_state import APP_VERSION
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PORT = 6801
-ALLOWED_EXTENSION_SCHEMES = ("chrome-extension://", "edge-extension://", "moz-extension://")
+EXTENSION_ORIGIN = "chrome-extension://pollnpejdakndicocekdpojibomkkllg"
 ALLOWED_DOWNLOAD_SCHEMES = ("http", "https", "magnet")
 
 
 class InterceptorHandler(BaseHTTPRequestHandler):
     """Handles authenticated requests from browser extensions or single-instance CLI."""
 
+    timeout = 6
+
     def log_message(self, format, *args):
-        logger.debug("%s - - [%s] %s", self.address_string(), self.log_date_time_string(), format % args)
+        return
 
     def _allowed_hosts(self) -> set[str]:
         port = self.server.server_address[1]
@@ -40,14 +42,16 @@ class InterceptorHandler(BaseHTTPRequestHandler):
 
     def _is_valid_host(self) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
-        return host in self._allowed_hosts()
+        return len(self.headers.get_all("Host", [])) == 1 and host in self._allowed_hosts()
 
     def _is_allowed_origin(self) -> tuple[bool, Optional[str]]:
+        if len(self.headers.get_all("Origin", [])) > 1:
+            return False, None
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
             # Non-browser clients (e.g. single-instance CLI forwarding) omit Origin
             return True, None
-        if origin.lower().startswith(ALLOWED_EXTENSION_SCHEMES):
+        if origin == EXTENSION_ORIGIN:
             return True, origin
         return False, None
 
@@ -56,21 +60,24 @@ class InterceptorHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-HyDownload-Token, X-HyDownload-Source")
+        self.send_header(
+            "Access-Control-Allow-Headers", "Content-Type, X-HyDownload-Proof, X-HyDownload-Token, X-HyDownload-Source"
+        )
 
     def _send_json(self, code: int, payload: dict, origin: Optional[str] = None):
         self.send_response(code)
+        self.send_header("Cache-Control", "no-store")
         self._send_cors_headers(origin)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode("utf-8"))
 
     def _is_authorized(self) -> bool:
-        expected = getattr(self.server, "pairing_token", "") or ""
+        expected = getattr(self.server, "session_token", "") or ""
         supplied = (self.headers.get("X-HyDownload-Token") or "").strip()
-        if not expected or not supplied:
+        if not expected or not supplied or len(self.headers.get_all("X-HyDownload-Token", [])) != 1:
             return False
-        return hmac.compare_digest(expected, supplied)
+        return hmac.compare_digest(expected.encode(), supplied.encode())
 
     def do_OPTIONS(self):
         if not self._is_valid_host():
@@ -93,13 +100,31 @@ class InterceptorHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": "Origin not allowed"})
             return
 
+        if self.path.startswith("/proof/"):
+            nonce = self.path[7:]
+            if len(nonce) != 32 or not nonce.isalnum():
+                self._send_json(400, {"error": "Invalid challenge"})
+                return
+            key = self.server.pairing_token.encode()
+            supplied = self.headers.get("X-HyDownload-Proof", "").encode()
+            expected = hmac.digest(key, f"client:{nonce}".encode(), "sha256").hex().encode()
+            if not hmac.compare_digest(supplied, expected):
+                self._send_json(401, {"error": "Pairing required"}, origin)
+                return
+            session = self.server.session
+            digest = hmac.digest(key, f"server:{nonce}:{session}".encode(), "sha256").hex()
+            self._send_json(200, {"proof": digest, "session": session}, origin)
+            return
+        if not self._is_authorized():
+            self._send_json(401, {"error": "Session required"}, origin)
+            return
         if self.path in ("/ping", "/status", "/"):
             self._send_json(
                 200,
                 {
                     "status": "online",
                     "service": "hydownload managers Interceptor",
-                    "version": "2.0.0",
+                    "version": APP_VERSION,
                     "authenticated": self._is_authorized(),
                 },
                 origin=origin,
@@ -155,14 +180,15 @@ class InterceptorHandler(BaseHTTPRequestHandler):
 
             parsed = urlparse(url)
             scheme = parsed.scheme.lower()
-            is_cli = (self.headers.get("X-HyDownload-Source") or "").strip().lower() == "cli"
-            is_local_torrent = is_cli and url.lower().endswith(".torrent") and Path(url).expanduser().is_file()
-
-            if scheme not in ALLOWED_DOWNLOAD_SCHEMES and not is_local_torrent:
+            if scheme not in ALLOWED_DOWNLOAD_SCHEMES or (
+                scheme == "magnet" and not url.lower().startswith("magnet:?")
+            ):
                 self._send_json(400, {"error": f"Unsupported URL scheme: {scheme or 'none'}"}, origin=origin)
                 return
 
-            logger.info("Authenticated /add request: %s (name: %s)", url[:80], data.get("filename"))
+            if scheme in ("http", "https") and (not parsed.hostname or parsed.username is not None):
+                self._send_json(400, {"error": "Invalid URL"}, origin)
+                return
 
             cb = getattr(self.server, "on_download_received", None)
             if cb is None:
@@ -176,15 +202,15 @@ class InterceptorHandler(BaseHTTPRequestHandler):
                 accepted, msg = (True, "queued")
 
             if accepted:
-                self._send_json(200, {"status": "queued", "url": url, "message": msg}, origin=origin)
+                self._send_json(200, {"status": "queued", "message": msg}, origin=origin)
             else:
                 self._send_json(422, {"error": msg or "Download rejected"}, origin=origin)
 
-        except json.JSONDecodeError:
+        except (ValueError, UnicodeError):
             self._send_json(400, {"error": "Malformed JSON"}, origin=origin)
         except Exception as e:
-            logger.error("Error processing /add request: %s", e)
-            self._send_json(500, {"error": str(e)}, origin=origin)
+            logger.error("Add request failed (%s)", type(e).__name__)
+            self._send_json(500, {"error": "Unable to handle request"}, origin=origin)
 
 
 class ReusableHTTPServer(ThreadingHTTPServer):
@@ -222,6 +248,10 @@ class BrowserInterceptorServer:
             self._server = ReusableHTTPServer(("127.0.0.1", self.port), InterceptorHandler)
             self._server.on_download_received = self.on_download
             self._server.pairing_token = self.pairing_token
+            self._server.session = secrets.token_hex(32)
+            self._server.session_token = hmac.digest(
+                self.pairing_token.encode(), f"session:{self._server.session}".encode(), "sha256"
+            ).hex()
             self._running = True
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()

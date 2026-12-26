@@ -1,0 +1,10 @@
+{
+  "ready_s": 0.304,
+  "idle_app_cpu_percent": 0.111,
+  "initial_100_ms": 21.9,
+  "refresh_100_ms": 3.8,
+  "initial_500_ms": 7.7,
+  "refresh_500_ms": 5.5,
+  "initial_1000_ms": 10.6,
+  "refresh_1000_ms": 7.2
+}

@@ -383,3 +383,16 @@ QMenu::separator {
     background: #242728;
     margin: 4px 6px;
 }
+
+QComboBox, QLineEdit#SearchBox, QListWidget, QTabWidget::pane, QTabBar::tab {
+    background: #181A1B; color: #EDF7F6; border: 1px solid #303435; border-radius: 5px; padding: 5px 8px;
+}
+QTabBar::tab:selected {background: #2660A4;}
+QFrame#NoticeBar { background: #181A1B; }
+QComboBox QAbstractItemView { background: #181A1B; color: #EDF7F6; selection-background-color: #2660A4; }
+
+/* ProfilePicker paints one vector chevron. Suppress the platform arrow and bevel. */
+QComboBox#ModeSwitch::drop-down { width: 26px; border: none; background: transparent; }
+QComboBox#ModeSwitch::down-arrow { image: none; width: 0px; height: 0px; }
+QComboBox#ModeSwitch:hover { border-color: #5E675D; }
+QComboBox#ModeSwitch:focus { border-color: #2660A4; }

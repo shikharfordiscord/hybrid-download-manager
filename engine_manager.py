@@ -3,8 +3,7 @@ engine_manager.py — aria2c RPC Daemon Lifecycle Manager
 ========================================================
 Launches aria2c as a hidden subprocess in RPC mode on a dynamically-assigned
 free port, with optimised settings for multi-connection HTTP downloads and
-full BitTorrent/DHT support.  Guarantees clean shutdown via atexit, signal
-handlers, and context-manager protocol.
+BitTorrent/DHT support. Handles shutdown via atexit and the context manager.
 
 Usage:
     engine = Aria2Engine(download_dir="~/Downloads")
@@ -16,16 +15,18 @@ Usage:
 from __future__ import annotations
 
 import atexit
+import json
 import logging
 import os
 import platform
 import secrets
 import shutil
-import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import Optional
 
@@ -34,21 +35,17 @@ import aria2p
 logger = logging.getLogger(__name__)
 
 
-# High-reliability modern BitTorrent trackers to supplement dead tracker links in magnets
-DEFAULT_BT_TRACKERS = [
-    "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.tracker.cl:1337/announce",
-    "udp://open.demonii.com:1337/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
-    "udp://explodie.org:6969/announce",
-    "udp://tracker.bittor.pw:1337/announce",
-    "udp://tracker.openbittorrent.com:6969/announce",
-    "http://tracker.openbittorrent.com:80/announce",
-    "udp://exodus.desync.com:6969/announce",
-    "udp://tracker.moeking.me:6969/announce",
-    "udp://p4p.arenabg.ch:1337/announce",
-]
+class _LocalClient(aria2p.Client):
+    """Keep authenticated RPC on loopback, independent of proxies and netrc."""
+
+    def post(self, payload: str) -> dict:
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
+        try:
+            connection.request("POST", "/jsonrpc", payload.encode("utf-8"),
+                               {"Content-Type": "application/json"})
+            return json.loads(connection.getresponse().read())
+        finally:
+            connection.close()
 
 
 class Aria2EngineError(Exception):
@@ -106,9 +103,9 @@ class Aria2Engine:
 
             # 3. macOS: PATH and standard Homebrew locations
             for cand in ("aria2c", "/opt/homebrew/bin/aria2c", "/usr/local/bin/aria2c"):
-                p = shutil.which(cand) or (cand if os.path.isfile(cand) else None)
-                if p:
-                    return str(p)
+                found = shutil.which(cand) or (cand if os.path.isfile(cand) else None)
+                if found:
+                    return found
 
         # 4. Generic PATH search (last resort, any OS)
         found = shutil.which(bin_name)
@@ -125,17 +122,20 @@ class Aria2Engine:
         aria2c_path: Optional[str] = None,
         extra_args: Optional[list[str]] = None,
         session_file: Optional[str | Path] = None,
+        allow_loopback: bool = False,
     ) -> None:
+        self.allow_loopback = allow_loopback
         self.download_dir = Path(download_dir).expanduser().resolve()
         self.connections = connections
         self.splits = splits
         # Always authenticate aria2 RPC with a fresh per-launch secret unless explicitly provided
-        self.rpc_secret = rpc_secret if rpc_secret is not None else secrets.token_urlsafe(32)
+        self._explicit_secret = rpc_secret
+        self.rpc_secret = rpc_secret or secrets.token_urlsafe(32)
         self.extra_args = extra_args or []
         self.session_file = (
             Path(session_file).expanduser().resolve()
             if session_file is not None
-            else (Path.home() / ".aria2" / "hydownload.session")
+            else None
         )
 
         # Locate the aria2c binary
@@ -167,17 +167,18 @@ class Aria2Engine:
 
     @property
     def rpc_url(self) -> str:
-        return f"http://localhost:{self.rpc_port}/jsonrpc"
+        return f"http://127.0.0.1:{self.rpc_port}/jsonrpc"
 
     @property
     def client(self) -> aria2p.API:
         """Return a connected aria2p.API client, creating one if needed."""
         if self._client is None:
             self._client = aria2p.API(
-                aria2p.Client(
-                    host="http://localhost",
+                _LocalClient(
+                    host="http://127.0.0.1",
                     port=self.rpc_port,
-                    secret=self.rpc_secret or "",
+                    secret=self.rpc_secret,
+                    timeout=2.0,
                 )
             )
         return self._client
@@ -191,30 +192,37 @@ class Aria2Engine:
     def _launch_and_wait(self) -> tuple[bool, str]:
         """Build command, launch aria2c subprocess, and wait for RPC readiness."""
         cmd = self._build_command()
-        logger.info("Starting aria2c: %s", " ".join(cmd))
+        logger.info("Starting aria2c on loopback")
 
         popen_kwargs: dict = {
             "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
         }
         if platform.system() == "Windows":
             # Suppress the black console window that would flash on screen
-            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
             # Prevent the child from receiving Ctrl-C meant for the parent
-            popen_kwargs["preexec_fn"] = os.setpgrp
+            popen_kwargs["start_new_session"] = True
 
-        self._process = subprocess.Popen(cmd, **popen_kwargs)
+        # A private one-use config keeps the RPC credential out of process listings.
+        if any(c in self.rpc_secret for c in "\r\n\x00"):
+            raise ValueError("Invalid RPC secret")
+        with tempfile.TemporaryDirectory(prefix="hy-rpc-") as private:
+            config = Path(private) / "aria2.conf"
+            config.touch(mode=0o600)
+            config.write_text(f"rpc-secret={self.rpc_secret}\n", encoding="utf8")
+            cmd[cmd.index("--no-conf=true")] = f"--conf-path={config}"
+            popen_kwargs["env"] = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+            self._process = subprocess.Popen(cmd, **popen_kwargs)
+            if self._wait_for_rpc():
+                return True, ""
 
-        if self._wait_for_rpc():
-            return True, ""
-
-        stderr_output = ""
-        if self._process and self._process.stderr:
-            stderr_output = self._process.stderr.read().decode(errors="replace")
-        exit_code = self._process.poll() if self._process else None
+        # Never read a live pipe or surface daemon output (may contain credentials).
+        exit_code = self._process.poll()
         self._kill_process()
-        return False, f"(exit_code={exit_code}) {stderr_output}".strip()
+        return False, "RPC timed out" if exit_code is None else f"exit code {exit_code}"
 
     def start(self) -> "Aria2Engine":
         """Launch the aria2c daemon and block until the RPC port is ready."""
@@ -222,12 +230,18 @@ class Aria2Engine:
             logger.info("aria2c is already running on port %d", self.rpc_port)
             return self
 
+        self._stopped = False
+        self._client = None
+        self.rpc_secret = self._explicit_secret or secrets.token_urlsafe(32)
         self._rpc_port = self._find_free_port()
         self.download_dir.mkdir(parents=True, exist_ok=True)
-        (Path.home() / ".aria2").mkdir(parents=True, exist_ok=True)
+        if self.session_file is not None:
+            self.session_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if self.session_file.is_file():
+                self.session_file.chmod(0o600)
 
-        ok, stderr_output = self._launch_and_wait()
-        if not ok and self.session_file.is_file():
+        ok, failure = self._launch_and_wait()
+        if not ok and self.session_file is not None and self.session_file.is_file():
             logger.warning(
                 "aria2c failed to start with session file %s; backing up and retrying clean launch.",
                 self.session_file,
@@ -236,22 +250,18 @@ class Aria2Engine:
                 self.session_file.replace(self.session_file.with_suffix(".session.bak"))
             except OSError as e:
                 logger.warning("Could not back up corrupted session file %s: %s", self.session_file, e)
-            ok, stderr_output = self._launch_and_wait()
+            ok, failure = self._launch_and_wait()
 
         if not ok:
             raise Aria2EngineError(
                 f"aria2c failed to start within {self._STARTUP_TIMEOUT_SEC}s.\n"
-                f"stderr: {stderr_output}"
+                f"{failure}"
             )
 
         # Register atexit fallback (let Qt handle normal termination via closeEvent)
         atexit.register(self.stop)
 
-        logger.info(
-            "aria2c ready — RPC on port %d, download dir: %s",
-            self._rpc_port,
-            self.download_dir,
-        )
+        logger.info("aria2c ready on port %d", self._rpc_port)
         return self
 
     def stop(self) -> None:
@@ -259,24 +269,26 @@ class Aria2Engine:
         if self._stopped:
             return
         self._stopped = True
+        atexit.unregister(self.stop)
 
         try:
-            if not self.is_running:
+            if self._process is None or not self.is_running:
                 logger.debug("aria2c process is not running; nothing to stop.")
                 return
 
             logger.info("Shutting down aria2c (pid=%d) …", self._process.pid)
 
-            # 1. Try graceful RPC shutdown
-            try:
-                self.client.client.shutdown()
-                self._process.wait(timeout=2)
-                logger.info("aria2c shut down gracefully via RPC.")
-                return
-            except Exception:
-                pass
+            # On POSIX aria2 handles SIGTERM gracefully without the RPC delay.
+            # On Windows terminate() is abrupt, so give RPC time to flush first.
+            if sys.platform == "win32":
+                try:
+                    self.client.client.shutdown()
+                    self._process.wait(timeout=4)
+                    return
+                except (OSError, HTTPException, ValueError, aria2p.ClientException,
+                        subprocess.TimeoutExpired):
+                    pass
 
-            # 2. SIGTERM
             try:
                 self._process.terminate()
                 self._process.wait(timeout=2)
@@ -285,7 +297,6 @@ class Aria2Engine:
             except subprocess.TimeoutExpired:
                 pass
 
-            # 3. SIGKILL as a last resort
             self._kill_process()
             logger.warning("aria2c killed via SIGKILL.")
         except Exception as e:
@@ -310,16 +321,29 @@ class Aria2Engine:
 
     def _build_command(self) -> list[str]:
         """Assemble the aria2c CLI arguments."""
+        assert self._aria2c_bin
         cmd = [
             self._aria2c_bin,
+            "--no-conf=true",
+            f"--stop-with-process={os.getpid()}",
+            "--no-netrc=true",
             "--enable-rpc=true",
+            "--rpc-save-upload-metadata=false",
+            "--rpc-max-request-size=12M",
             f"--rpc-listen-port={self._rpc_port}",
             "--rpc-listen-all=false",          # localhost only
             f"--dir={self.download_dir}",
             f"--max-connection-per-server={self.connections}",
             f"--split={self.splits}",
             "--min-split-size=1M",
-            "--continue=true",                 # resume partial downloads
+            "--continue=false",
+            "--rpc-allow-origin-all=false",
+            "--check-certificate=true",
+            "--timeout=20",
+            "--bt-force-encryption=false",  # allow peers that do not negotiate encryption
+            "--bt-min-crypto-level=arc4",
+            "--bt-require-crypto=false",
+            "--follow-metalink=false",
             "--max-concurrent-downloads=5",
             "--optimize-concurrent-downloads=true",
             "--max-overall-download-limit=0",  # unlimited
@@ -334,22 +358,15 @@ class Aria2Engine:
             "--enable-peer-exchange=true",
             "--listen-port=6881-6999",
             "--dht-listen-port=6881-6999",
-            f"--dht-file-path={Path.home() / '.aria2' / 'dht.dat'}",
-            f"--dht-file-path6={Path.home() / '.aria2' / 'dht6.dat'}",
-            "--dht-entry-point=dht.transmissionbt.com:6881",
-            "--dht-entry-point6=dht.transmissionbt.com:6881",
-            "--dht-entry-point=router.bittorrent.com:6881",
-            "--dht-entry-point=router.utorrent.com:6881",
-            f"--bt-tracker={','.join(DEFAULT_BT_TRACKERS)}",
             "--bt-tracker-connect-timeout=5",  # don't stall 60s on dead trackers after metadata
             "--bt-tracker-timeout=5",
-            "--bt-enable-lpd=true",            # local peer discovery
+            "--bt-enable-lpd=false",
             "--bt-max-peers=150",
             "--bt-request-peer-speed-limit=200K",
             "--bt-prioritize-piece=head",
             "--seed-ratio=1.0",
-            "--bt-save-metadata=true",
-            "--follow-torrent=mem",            # parse .torrent in memory
+            "--bt-save-metadata=false",
+            "--follow-torrent=false",
 
             # ── Misc ────────────────────────────────────────────────────
             "--auto-file-renaming=true",
@@ -358,17 +375,18 @@ class Aria2Engine:
             "--console-log-level=warn",
             "--summary-interval=0",
             "--daemon=false",                  # stay in foreground for Popen
-            f"--save-session={self.session_file}",
-            "--save-session-interval=10",
         ]
 
-        if self.session_file.is_file():
-            cmd.append(f"--input-file={self.session_file}")
+        if self.session_file is None:
+            cmd.append("--seed-time=0")
+        else:
+            # Legacy session support is opt-in. Session files may hold private URLs.
+            cmd.extend([f"--save-session={self.session_file}", "--save-session-interval=10"])
+            if self.session_file.is_file():
+                cmd.append(f"--input-file={self.session_file}")
 
-        if self.rpc_secret:
-            cmd.append(f"--rpc-secret={self.rpc_secret}")
 
-        cmd.extend(self.extra_args)
+        cmd.extend(arg for arg in self.extra_args if not arg.startswith(("--no-conf", "--conf-path", "--rpc-", "--enable-rpc")))
         return cmd
 
     @staticmethod
@@ -383,14 +401,12 @@ class Aria2Engine:
         deadline = time.monotonic() + self._STARTUP_TIMEOUT_SEC
         while time.monotonic() < deadline:
             # Check if the process died
-            if self._process.poll() is not None:
+            if self._process is None or self._process.poll() is not None:
                 return False
             try:
-                with socket.create_connection(
-                    ("127.0.0.1", self._rpc_port), timeout=0.5
-                ):
-                    return True
-            except OSError:
+                _LocalClient(port=self.rpc_port, secret=self.rpc_secret, timeout=0.5).get_version()
+                return True
+            except (OSError, HTTPException, ValueError, aria2p.ClientException):
                 time.sleep(self._STARTUP_POLL_SEC)
         return False
 
@@ -399,12 +415,6 @@ class Aria2Engine:
         if self._process and self._process.poll() is None:
             self._process.kill()
             self._process.wait(timeout=2)
-
-    def _signal_handler(self, signum: int, _frame) -> None:
-        """Handle SIGTERM/SIGINT by cleaning up, then re-raising."""
-        self.stop()
-        sys.exit(128 + signum)
-
 
 # ── Quick self-test ─────────────────────────────────────────────────────
 if __name__ == "__main__":

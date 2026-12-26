@@ -55,3 +55,8 @@ _extracted/
 *.log
 dht.dat
 dht6.dat
+.mypy_cache/
+.ruff_cache/
+*.sqlite3*
+dist-v4/
+build_bin_v4/
