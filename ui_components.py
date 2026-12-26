@@ -17,12 +17,12 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QPolygonF,
 )
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
-    QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFrame,
@@ -37,7 +37,6 @@ from PyQt6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QStyleFactory,
-    QTabWidget,
     QTextEdit,
     QTreeWidget,
     QVBoxLayout,
@@ -45,6 +44,7 @@ from PyQt6.QtWidgets import (
 )
 
 from download_controller import DownloadType
+from hydownload.ui.motion import MotionDialog, MotionTabs, Transition
 from platform_service import (
     get_resource_path,
     get_sleep_label,
@@ -454,6 +454,51 @@ def icon_button(icon: str, text: str) -> QPushButton:
     return button
 
 
+class PlaybackButton(QPushButton):
+    """Morph the two halves of a play triangle into parallel pause bars."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("ToolbarIconBtn")
+        self.setFixedSize(32, 32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._position = 0.
+        self._motion = Transition(self, self._paint_position)
+        self.action = None
+        self.set_action("")
+
+    def set_action(self, action):
+        if action == self.action:
+            return
+        self.action = action
+        caption = {"pause": "Pause selected transfers", "resume": "Resume selected transfers"}
+        self.setEnabled(bool(action))
+        self.setAccessibleName(caption.get(action, "Pause or resume selected transfers"))
+        self.setToolTip(caption.get(action, "Select a running or paused transfer"))
+        self._motion.play(self._position, float(action == "pause"), 125)
+
+    def _paint_position(self, value):
+        self._position = value
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(self.rect().center().x() + 1, self.rect().center().y() + 1)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLOR_TEXT if self.isEnabled() else COLOR_MUTED))
+        t = self._position
+        if not t:
+            painter.drawPolygon(QPolygonF([QPointF(-4, -6), QPointF(6, 0), QPointF(-4, 6)]))
+            return
+        for left, right, outer, inner in ((-4-t, 1-3*t, 6, 3+3*t), (1+t, 6-t, 3+3*t, 6*t)):
+            painter.drawPolygon(QPolygonF([
+                QPointF(left, -outer), QPointF(right, -inner),
+                QPointF(right, inner), QPointF(left, outer),
+            ]))
+
+
 class ProfilePicker(QComboBox):
     """Use a list below the control on every platform, including macOS."""
 
@@ -757,7 +802,7 @@ class TransferTree(QTreeWidget):
         super().keyPressEvent(event)
 
 
-class AddDownloadDialog(QDialog):
+class AddDownloadDialog(MotionDialog):
     """Collect links, torrent files, and options for detected split archives."""
 
     def __init__(self, parent, default_dir, initial_text="", parse_archives=None):
@@ -863,7 +908,7 @@ def choose_folder(parent, field: QLineEdit):
         field.setText(directory)
 
 
-class SettingsDialog(QDialog):
+class SettingsDialog(MotionDialog):
     rotate_requested = pyqtSignal()
 
     def __init__(self, parent, download_dir, clipboard_enabled, sleep_enabled, pairing_token,
@@ -876,7 +921,7 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
         layout.addWidget(label("Settings", "DialogTitle"))
-        self.tabs = QTabWidget()
+        self.tabs = MotionTabs()
         self.tabs.addTab(self._general(download_dir, clipboard_enabled, sleep_enabled, seed), "General")
         self.tabs.addTab(self._network(endpoint), "Network")
         self.tabs.addTab(self._browser(pairing_token), "Browser")
@@ -1024,7 +1069,7 @@ class SettingsDialog(QDialog):
         show(self, "Default Handlers", f"{magnet_message}\n{torrent_message}")
 
 
-class FileSelectionDialog(QDialog):
+class FileSelectionDialog(MotionDialog):
     """Choose torrent file indices while retaining the engine's current selection."""
 
     def __init__(self, parent, filenames: list[str], selected: list[int]):

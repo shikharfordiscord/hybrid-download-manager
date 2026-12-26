@@ -200,3 +200,94 @@ def test_profile_popup_fits_all_modes(app, request):
         if picker is not None:
             picker.hidePopup()
         app.setStyleSheet(previous)
+
+
+def test_inspector_collapse_reclaims_queue_space_and_restores_height(window, app):
+    splitter = window.splitter
+    splitter.setSizes([350, 270])
+    app.processEvents()
+    queue_height, expanded = splitter.sizes()
+    window.inspector_toggle.click()
+    window._inspector_motion.setCurrentTime(window._inspector_motion.duration())
+    app.processEvents()
+    queue_after, collapsed = splitter.sizes()
+    assert collapsed <= window.inspector_toggle.height() + 12
+    assert queue_after - queue_height == expanded - collapsed
+    assert not splitter.handle(1).isEnabled()
+    window.resize(window.width(), window.height() + 80)
+    app.processEvents()
+    assert splitter.sizes()[1] == collapsed
+    window._show_inspector()
+    window._inspector_motion.setCurrentTime(window._inspector_motion.duration())
+    app.processEvents()
+    assert splitter.sizes()[1] == expanded
+    assert splitter.handle(1).isEnabled()
+
+
+def test_playback_follows_selection_and_updates(window):
+    button = window.playback
+    assert not button.isEnabled()
+    rows = [make_stats("1", "one", "active"), make_stats("2", "two", "paused"),
+            make_stats("3", "three", "complete")]
+    window.backend.updated.emit(rows, {}, [])
+    window.tree.selectAll()
+    assert button.action == "pause"
+    button.click()
+    assert window.backend.commands[-1] == ("pause", [("download", "1")])
+    rows[0] = make_stats("1", "one", "paused")
+    window.backend.updated.emit(rows, {}, [])
+    assert button.action == "resume"
+    button.click()
+    assert window.backend.commands[-1] == ("resume", [("download", "1"), ("download", "2")])
+    window.tree.setCurrentItem(window.tree.topLevelItem(2))
+    assert not button.isEnabled()
+
+
+def test_inspector_direction_change_preserves_user_size(window, app):
+    window.splitter.setSizes([350, 255])
+    app.processEvents()
+    expanded = window.splitter.sizes()[1]
+    window.inspector_toggle.click()
+    motion = window._inspector_motion
+    motion.setCurrentTime(motion.duration() // 2)
+    window.inspector_toggle.click()
+    motion.setCurrentTime(motion.duration())
+    app.processEvents()
+    assert window.splitter.sizes()[1] == expanded
+    assert window.inspector_tabs.isVisible()
+
+
+def test_fade_dialog_preserves_result_and_escape(app):
+    dialog = FileSelectionDialog(None, ["test.txt"], [1])
+    dialog.show()
+    dialog.accept()
+    dialog._fade.setCurrentTime(dialog._fade.duration())
+    assert not dialog.isVisible() and dialog.result() == 1
+    dialog.show()
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    dialog._fade.setCurrentTime(dialog._fade.duration())
+    assert not dialog.isVisible() and dialog.result() == 0
+
+
+def test_reduced_motion_is_instant(window, monkeypatch):
+    from hydownload.ui import motion
+
+    monkeypatch.setattr(motion, "duration", lambda _: 0)
+    window.backend.updated.emit([make_stats("item", "one", "active")], {}, [])
+    window.tree.selectAll()
+    assert window.playback._position == 1
+    window.inspector_toggle.click()
+    assert not window.inspector_tabs.isVisible()
+    window._show_notice("Test")
+    assert window.notice_bar.isVisible()
+    window.notice_bar.reveal(False)
+    assert not window.notice_bar.isVisible()
+
+
+def test_fast_tab_changes_release_effect(window):
+    tabs = window.inspector_tabs
+    for index in (0, 2, 4, 1):
+        tabs.setCurrentIndex(index)
+        assert tabs.currentIndex() == index
+    tabs._fade.setCurrentTime(tabs._fade.duration())
+    assert all(tabs.widget(i).graphicsEffect() is None for i in range(tabs.count()))

@@ -14,6 +14,8 @@ See the [security changes and remaining limits](SECURITY-REVIEW.md) before downl
 
 Choose **+ Add URL / Magnet**, paste one link per line, or drop a torrent file on the window. The queue supports search, category filters, multi-selection and contextual controls. Click a row and open the inspector for speed history, file selection, connections and activity. Removing a job leaves its files on disk.
 
+Select a transfer and click the toolbar play/pause button or press Space. For a mixed selection, the button pauses running transfers first. Once all selected transfers are paused, it resumes them together. Selecting an archive part controls its batch. The button follows the engine's reported status. Short transitions respect the system Reduce Motion preference when Qt reports it.
+
 | Mode | What changes |
 | --- | --- |
 | Smart Balance | The default. Estimates throughput, leaves some headroom and backs off when measured connection times increase. |

@@ -27,7 +27,6 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QSystemTrayIcon,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -47,6 +46,7 @@ from app_state import (
 from clipboard_monitor import ClipboardMonitor
 from download_controller import DownloadStats, DownloadType
 from hydownload.ui.instance import SingleInstance
+from hydownload.ui.motion import MotionTabs, NoticePanel, Transition, duration
 from platform_service import (
     SleepPreventer,
     get_app_style,
@@ -67,6 +67,7 @@ from ui_components import (
     AddDownloadDialog,
     ChunkMapWidget,
     FileSelectionDialog,
+    PlaybackButton,
     ProfilePicker,
     SettingsDialog,
     SidebarNavButton,
@@ -97,6 +98,7 @@ CATEGORIES = {
 class MainWindow(QMainWindow):
     def __init__(self, mono_family: str, backend_factory=None):
         super().__init__()
+        self._window_fade = Transition(self, self.setWindowOpacity)
         self.mono_family = mono_family
         self.setWindowTitle(TITLE)
         self.setWindowIcon(make_vector_icon("download", COLOR_BLUE, 28))
@@ -163,7 +165,7 @@ class MainWindow(QMainWindow):
         main.addWidget(self._build_toolbar())
 
 
-        self.notice_bar = QFrame()
+        self.notice_bar = NoticePanel()
         self.notice_bar.setObjectName("NoticeBar")
         notice_row = QHBoxLayout(self.notice_bar)
         notice_row.setContentsMargins(12, 4, 6, 4)
@@ -174,7 +176,7 @@ class MainWindow(QMainWindow):
         self.notice_action.clicked.connect(self._review_clipboard)
         notice_row.addWidget(self.notice_action)
         dismiss = icon_button("check", "Dismiss message")
-        dismiss.clicked.connect(self.notice_bar.hide)
+        dismiss.clicked.connect(lambda: self.notice_bar.reveal(False))
         notice_row.addWidget(dismiss)
         main.addWidget(self.notice_bar)
         self.notice_bar.hide()
@@ -182,9 +184,14 @@ class MainWindow(QMainWindow):
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.addWidget(self._build_transfer_tree())
-        self.splitter.addWidget(self._build_inspector())
+        self.inspector_panel = self._build_inspector()
+        self._inspector_max_height = self.inspector_panel.maximumHeight()
+        self.splitter.addWidget(self.inspector_panel)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setSizes([430, 210])
+        self._inspector_motion = Transition(self, self._resize_inspector)
+        self._inspector_motion.finished.connect(self._finish_inspector)
+        self._inspector_height = 210
         main.addWidget(self.splitter, 1)
         main.addWidget(self._build_status())
         outer.addWidget(content, 1)
@@ -273,12 +280,11 @@ class MainWindow(QMainWindow):
         self.profile.setCurrentText(self.mode)
         self.profile.currentTextChanged.connect(self._on_mode_changed)
         hbox.addWidget(self.profile)
-
-
+        self.playback = PlaybackButton()
+        self.playback.clicked.connect(self._toggle_playback)
+        hbox.addWidget(self.playback)
 
         for icon_kind, tip, slot in [
-            ("play", "Start / Resume Selected", lambda: self._submit_selection("resume")),
-            ("pause", "Pause Selected", lambda: self._submit_selection("pause")),
             ("trash", "Remove Selected", self._remove_selected),
             ("gear", "Settings & Browser Extension", self._on_open_settings),
         ]:
@@ -341,6 +347,8 @@ class MainWindow(QMainWindow):
         self.tree.row_action_requested.connect(self._on_row_action)
         self.tree.itemDoubleClicked.connect(lambda *_: self._show_inspector())
         self.tree.itemSelectionChanged.connect(self._refresh_inspector)
+        self.tree.itemSelectionChanged.connect(self._sync_playback)
+        self.tree.setAnimated(bool(duration(100)))
         return self.tree
 
     def _build_inspector(self):
@@ -353,7 +361,7 @@ class MainWindow(QMainWindow):
         top.setSpacing(8)
         self.inspector_toggle = QPushButton("Inspector")
         self.inspector_toggle.setObjectName("TextButton")
-        self.inspector_toggle.setIcon(make_vector_icon("chevron_up", COLOR_MUTED, 14))
+        self.inspector_toggle.setIcon(make_vector_icon("chevron_down", COLOR_MUTED, 14))
         self.inspector_toggle.setCheckable(True)
         self.inspector_toggle.setToolTip("Toggle transfer inspector")
 
@@ -363,7 +371,7 @@ class MainWindow(QMainWindow):
         top.addWidget(self.inspector_name, 1)
         layout.addLayout(top)
 
-        self.inspector_tabs = QTabWidget()
+        self.inspector_tabs = MotionTabs()
         self.inspector_tabs.setObjectName("InspectorTabs")
         self.inspector_tabs.setMinimumHeight(155)
         self.inspector_tabs.tabBar().setExpanding(False)
@@ -449,9 +457,9 @@ class MainWindow(QMainWindow):
         ):
             self.inspector_tabs.addTab(tab, name)
         layout.addWidget(self.inspector_tabs)
-        self.inspector_toggle.toggled.connect(self._set_inspector_visible)
         self.inspector_tabs.setCurrentIndex(1)
         self.inspector_toggle.setChecked(True)
+        self.inspector_toggle.toggled.connect(self._set_inspector_visible)
         return frame
 
     @staticmethod
@@ -567,6 +575,7 @@ class MainWindow(QMainWindow):
     def _refresh_tree(self):
         search = self.search.text().strip()
         self.queue.refresh_tree(self.tree, self._active_category, self._selected_items(), groups=self.groups, search=search)
+        self._sync_playback()
         self._refresh_inspector()
 
     def _archive_clusters(self, raw):
@@ -687,6 +696,29 @@ class MainWindow(QMainWindow):
         group = next((group for group in self.groups if group.group_id == identifier), None)
         return None, group
 
+    def _playback_targets(self):
+        running, paused = {}, {}
+        for item in self.tree.selectedItems():
+            # An archive part always acts on the batch, even for multi-selection.
+            if item.parent() is not None:
+                item = item.parent()
+            action = TransferItemDelegate.row_action(self.tree.indexFromItem(item))
+            if action == "pause":
+                running[self._item_key(item)] = None
+            elif action == "play":
+                paused[self._item_key(item)] = None
+        if running:
+            return "pause", list(running)
+        return ("resume" if paused else ""), list(paused)
+
+    def _sync_playback(self):
+        self.playback.set_action(self._playback_targets()[0])
+
+    def _toggle_playback(self):
+        action, targets = self._playback_targets()
+        if targets:
+            self.backend.submit(action, targets)
+
     def _submit_selection(self, action):
         selected = self._selected_items()
         if selected:
@@ -702,8 +734,8 @@ class MainWindow(QMainWindow):
     def _on_row_action(self, action):
         if action == "details":
             self._show_inspector()
-        elif action == "play":
-            self._submit_selection("resume")
+        elif action in ("play", "pause"):
+            self._toggle_playback()
         elif action == "retry":
             item = self._selection()
             if item and item.data(3, ROLE_STATUS_RAW) == "authentication required":
@@ -750,8 +782,9 @@ class MainWindow(QMainWindow):
                     )
         menu.addAction("Show Inspector", self._show_inspector)
         menu.addSeparator()
-        menu.addAction("Pause", lambda: self._submit_selection("pause"))
-        menu.addAction("Resume", lambda: self._submit_selection("resume"))
+        action, targets = self._playback_targets()
+        if targets:
+            menu.addAction(action.capitalize(), lambda: self.backend.submit(action, targets))
         if item.data(3, ROLE_STATUS_RAW) in ("error", "authentication required"):
             menu.addAction("Retry", lambda: self._on_row_action("retry"))
         menu.addSeparator()
@@ -839,11 +872,37 @@ class MainWindow(QMainWindow):
         self._refresh_inspector()
 
     def _set_inspector_visible(self, visible):
-        self.inspector_tabs.setVisible(visible)
+        panel = self.inspector_panel
+        start = panel.height()
+        if not visible and self._inspector_motion.state() == Transition.State.Stopped:
+            self._inspector_height = start
         glyph = "chevron_down" if visible else "chevron_up"
         self.inspector_toggle.setIcon(make_vector_icon(glyph, COLOR_MUTED, 14))
-        if visible and hasattr(self, "inspector_tabs"):
+        self.splitter.handle(1).setEnabled(False)
+        self.inspector_tabs.setMinimumHeight(0)
+        self.inspector_tabs.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
+        self.inspector_tabs.show()
+        if visible:
             self._refresh_inspector()
+        collapsed = self.inspector_toggle.sizeHint().height() + panel.layout().contentsMargins().top() * 2
+        self._inspector_motion.play(start, self._inspector_height if visible else collapsed, 130)
+
+    def _resize_inspector(self, height):
+        self.inspector_panel.setMaximumHeight(height)
+        available = self.splitter.height() - self.splitter.handleWidth()
+        self.splitter.setSizes([max(1, available - height), height])
+
+    def _finish_inspector(self):
+        visible = self.inspector_toggle.isChecked()
+        self.inspector_tabs.setVisible(visible)
+        self.inspector_tabs.setMinimumHeight(155)
+        self.inspector_tabs.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        if visible:
+            self._resize_inspector(self._inspector_height)
+            self.inspector_panel.setMaximumHeight(self._inspector_max_height)
+        else:
+            self._resize_inspector(self.inspector_panel.sizeHint().height())
+        self.splitter.handle(1).setEnabled(visible)
 
     def _refresh_inspector(self):
         item = self._selection()
@@ -945,14 +1004,14 @@ class MainWindow(QMainWindow):
     def _show_notice(self, message, *, review_link=False):
         self.notice_text.setText(str(message))
         self.notice_action.setVisible(review_link)
-        self.notice_bar.show()
+        self.notice_bar.reveal(True)
 
     def _on_clipboard_link_detected(self, text):
         self._clipboard_url = text
         self._show_notice("Download link copied to the clipboard", review_link=True)
 
     def _review_clipboard(self):
-        self.notice_bar.hide()
+        self.notice_bar.reveal(False)
         self._on_add_download_dialog(self._clipboard_url)
 
     def accept_external_uris(self, uris):
@@ -1019,6 +1078,12 @@ class MainWindow(QMainWindow):
                 self.backend.stop()
             self.backend.wait()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not event.spontaneous() and not self._closing:
+            self.setWindowOpacity(.85)
+            self._window_fade.play(.85, 1., 110)
+
     def closeEvent(self, event):
         self._closing = True
         self.clipboard_monitor.stop()
@@ -1033,6 +1098,7 @@ class MainWindow(QMainWindow):
                 self.centralWidget().setEnabled(False)
                 self.menuBar().setEnabled(False)
                 self.backend.stop()
+                self._window_fade.play(self.windowOpacity(), .15, 90)
             return
         event.accept()
 
