@@ -396,3 +396,18 @@ QComboBox#ModeSwitch::drop-down { width: 26px; border: none; background: transpa
 QComboBox#ModeSwitch::down-arrow { image: none; width: 0px; height: 0px; }
 QComboBox#ModeSwitch:hover { border-color: #5E675D; }
 QComboBox#ModeSwitch:focus { border-color: #2660A4; }
+
+/* Open a list below the field instead of the macOS checkmark menu. */
+QComboBox#ModeSwitch { combobox-popup: 0; }
+QComboBox#ModeSwitch QAbstractItemView {
+    background: #181A1B;
+    border: 1px solid #303435;
+    border-radius: 6px;
+    padding: 3px;
+    outline: none;
+}
+QComboBox#ModeSwitch QAbstractItemView::item {
+    padding: 6px 8px;
+    border-radius: 4px;
+}
+QComboBox#ModeSwitch QAbstractItemView::item:selected { background: #2660A4; color: #EDF7F6; }

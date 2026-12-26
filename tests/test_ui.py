@@ -175,3 +175,28 @@ def test_mac_tray_menu_is_deferred_and_does_not_quit(app, monkeypatch, request, 
     window.close()
     app.processEvents()
     assert not window.tray_menu.isVisible()
+
+
+def test_profile_popup_fits_all_modes(app, request):
+    previous = app.styleSheet()
+    picker = None
+    try:
+        app.setStyleSheet(main_ui.get_resource_path("styles.qss").read_text(encoding="utf8"))
+        picker = request.getfixturevalue("window").profile
+        app.processEvents()
+        for row, name in enumerate(main_ui.PROFILES):
+            picker.showPopup()
+            app.processEvents()
+            view = picker.view()
+            assert view.isVisible()
+            assert view.window().y() >= picker.mapToGlobal(picker.rect().bottomLeft()).y() - 1
+            assert view.viewport().width() >= view.sizeHintForColumn(0)
+            for i in range(picker.count()):
+                assert view.viewport().rect().contains(view.visualRect(picker.model().index(i, 0)))
+            rect = view.visualRect(picker.model().index(row, 0))
+            QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+            assert picker.currentText() == name
+    finally:
+        if picker is not None:
+            picker.hidePopup()
+        app.setStyleSheet(previous)

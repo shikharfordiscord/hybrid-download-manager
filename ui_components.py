@@ -36,6 +36,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QStyle,
     QStyledItemDelegate,
+    QStyleFactory,
     QTabWidget,
     QTextEdit,
     QTreeWidget,
@@ -454,7 +455,24 @@ def icon_button(icon: str, text: str) -> QPushButton:
 
 
 class ProfilePicker(QComboBox):
-    """Keep the profile control's indicator visible on light and dark hosts."""
+    """Use a list below the control on every platform, including macOS."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ModeSwitch")
+        # macOS otherwise lays out a checkmark menu over the selected text.
+        style = QStyleFactory.create("Fusion")
+        style.setParent(self)
+        self.setStyle(style)
+        self.setItemDelegate(QStyledItemDelegate(self))
+
+    def showPopup(self):
+        view = self.view()
+        view.ensurePolished()
+        frame = 2 * view.frameWidth()
+        rows = sum(view.sizeHintForRow(i) for i in range(self.count()))
+        view.setMinimumSize(max(self.width(), view.sizeHintForColumn(0) + frame), rows + frame)
+        super().showPopup()
 
     def paintEvent(self, event):
         super().paintEvent(event)

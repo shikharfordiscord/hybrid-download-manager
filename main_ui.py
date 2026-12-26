@@ -267,7 +267,6 @@ class MainWindow(QMainWindow):
 
         hbox.addStretch(1)
         self.profile = ProfilePicker()
-        self.profile.setObjectName("ModeSwitch")
         self.profile.setAccessibleName("Download speed profile")
         self.profile.setToolTip("Download speed profile")
         self.profile.addItems(PROFILES)
